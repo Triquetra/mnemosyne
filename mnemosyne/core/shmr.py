@@ -28,6 +28,7 @@ else:
         np = None
 
 from mnemosyne.core import embeddings as _embeddings
+from mnemosyne.core.config import resolve_llm_enabled
 
 logger = logging.getLogger("mnemosyne.shmr")
 
@@ -95,7 +96,14 @@ def _init_schema(conn):
 def _embed(text: str) -> np.ndarray:
     """Embed text using Mnemosyne's embedding pipeline (BAAI/bge-small)."""
     np = _require_numpy()
-    emb = _embeddings.embed([text])
+    try:
+        emb = _embeddings.embed([text])
+    except Exception as exc:
+        logger.warning(
+            "SHMR embedding failed, using zero vector (%s): %s",
+            type(exc).__name__, exc,
+        )
+        return np.zeros(EMBEDDING_DIM, dtype=np.float32)
     if emb is None or len(emb) == 0:
         return np.zeros(EMBEDDING_DIM, dtype=np.float32)
     emb = emb[0]
@@ -200,17 +208,27 @@ RULES:
 def _call_llm(prompt: str, system: str = "") -> str:
     """Call the configured LLM for harmonization.
 
-    Uses the same LLM chain as mnemosyne_sleep's summarization:
-    local_llm first, fallback to cloud extraction client.
+    When LLM inference is enabled, try the local model first, then the cloud
+    extraction client.
     """
-    # Try local LLM first
     try:
-        from mnemosyne.core.local_llm import _call_local_llm
-        result = _call_local_llm(prompt, system=system, temperature=SHMR_TEMPERATURE)
-        if result and len(result.strip()) > 10:
-            return result
-    except Exception:
-        pass
+        from mnemosyne.core import local_llm
+    except Exception as exc:
+        logger.debug("SHMR could not load the local LLM (%s)", type(exc).__name__)
+        if not resolve_llm_enabled():
+            return ""
+    else:
+        if not local_llm.LLM_ENABLED:
+            return ""
+
+        try:
+            # The local backend accepts a single prompt argument.
+            local_prompt = f"{system}\n\n{prompt}" if system else prompt
+            result = local_llm._call_local_llm(local_prompt)
+            if result and len(result.strip()) > 10:
+                return result
+        except Exception as exc:
+            logger.debug("SHMR local LLM failed (%s)", type(exc).__name__)
 
     # Fallback to the cloud extraction client.
     #

@@ -15,7 +15,7 @@ The core storage model is **BEAM**. It has two searchable memory tiers, working 
 │  ┌─────────────────────────────────────────┐    │
 │  │  Working Memory                         │    │
 │  │  Hot context, auto-injected into prompts│    │
-│  │  TTL-based eviction (default: 168h)     │    │
+│  │  Consolidation TTL (default: 168h)      │    │
 │  │  Max items: 10,000                      │    │
 │  └───────────────────┬─────────────────────┘    │
 │                      │ sleep() consolidation     │
@@ -38,7 +38,7 @@ The core storage model is **BEAM**. It has two searchable memory tiers, working 
 
 - Stores recent, high-priority context
 - Auto-injected into LLM prompts via the `pre_llm_call` hook
-- Evicted by TTL (configurable, default 168 hours / 7 days) or item count limit
+- Unconsolidated rows are evicted by the item count limit; age-based deletion is opt-in (`wm_hard_expiry`)
 - Supports session-scoped and global-scope memories
 - Uses FTS5 for fast keyword search within the tier
 
@@ -73,7 +73,7 @@ The `sleep()` function summarizes stale working memories into episodic memory:
 5. Stamps `consolidated_at` on the source rows in `working_memory`
 6. Logs the consolidation event
 
-**Consolidation is additive, not destructive.** Step 5 marks the originals; it does not delete them. Rows with `consolidated_at` set are exempt from TTL and item-count trimming (`_trim_working_memory` in `mnemosyne/core/beam.py`) and stay recallable until an explicit `forget()`. Only *unconsolidated* rows are subject to the TTL window.
+**Consolidation is additive, not destructive.** Step 5 marks the originals; it does not delete them. Rows with `consolidated_at` set are exempt from TTL and item-count trimming (`_trim_working_memory` in `mnemosyne/core/beam.py`) and stay recallable until an explicit `forget()`. Only *unconsolidated* rows are subject to the item limit, and to the TTL if `wm_hard_expiry` is on.
 
 The one visible consequence: consolidated rows are excluded from hot prompt-injection context (`get_context()`) so they do not crowd out fresh memories. Set `MNEMOSYNE_CONTEXT_INCLUDE_CONSOLIDATED=1` to restore the older behaviour. This does not affect `recall()`, where consolidated rows are always eligible.
 
@@ -99,7 +99,7 @@ print(f"Consolidated {result['consolidated']} memories")
 
 ## SQLite Backend
 
-By default, the main database lives at `~/.hermes/mnemosyne/data/mnemosyne.db`. Named memory banks use separate SQLite files under `~/.hermes/mnemosyne/data/banks/<name>/`, and standalone `TripleStore()` may use `triples.db` in the data directory.
+By default, the main database lives at `~/.hermes/mnemosyne/data/mnemosyne.db`. Named memory banks use separate SQLite files under `~/.hermes/mnemosyne/data/banks/<name>/`, and standalone `TripleStore()` uses its own `triples.db` in the data directory rather than any bank's `mnemosyne.db`; see the Temporal Knowledge Graph section below for what that means for triples specifically.
 
 ### Tables
 
@@ -272,6 +272,13 @@ kg.add("Maya", "assigned_to", "api-gateway", valid_from="2026-03-01")
 ```
 
 When a triple is added for an existing `(subject, predicate)` pair, the previous triple's `valid_until` is automatically set, enabling point-in-time queries.
+
+Bare `TripleStore()` above is a standalone store: it always opens its own `triples.db`, never the calling bank's `mnemosyne.db`. The `mnemosyne_triple_add`/`mnemosyne_triple_query` MCP tools resolve the bank's `mnemosyne.db` instead, so triples written through the bare constructor are not visible to them (#548). Use `TripleStore.for_bank(bank)` to get the store instance backed by the same file a given bank's MCP tools use:
+
+```python
+kg = TripleStore.for_bank("work")   # same file as Mnemosyne(bank="work")'s MCP tools
+kg.add("Maya", "assigned_to", "auth-migration", valid_from="2026-01-15")
+```
 
 ## Data Flow
 

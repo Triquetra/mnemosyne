@@ -16,6 +16,7 @@ Zero LLM calls for gist extraction (rule-based).
 Zero LLM calls for fact extraction (pattern-based).
 """
 
+import os
 import re
 import json
 import sqlite3
@@ -38,6 +39,19 @@ _LOW_QUALITY_SUBJECT_LEADERS = frozenset({
     "i", "you", "he", "she", "they", "we",
     "him", "her", "them", "us",
     "my", "your", "his", "their", "our", "its",
+    # Common sentence-opening adverbs, pronouns, conjunctions, and discourse
+    # markers that are capitalized solely because they start a sentence.
+    "actually", "apparently", "assuming", "basically", "certainly",
+    "clearly", "consider", "considering", "currently", "especially",
+    "eventually", "fortunately", "generally", "given", "hello", "hey",
+    "hi", "hopefully", "importantly", "interestingly", "literally",
+    "meanwhile", "naturally", "nevertheless", "nobody", "nonetheless",
+    "normally", "notice", "obviously", "overall", "perhaps",
+    "personally", "presumably", "previously", "probably", "recently",
+    "regardless", "remember", "seemingly", "seriously", "similarly",
+    "somebody", "someone", "specifically", "suppose", "supposedly",
+    "surely", "thankfully", "typically", "ultimately", "unfortunately",
+    "usually", "whenever", "wherever", "whoever", "yesterday",
 })
 
 # Article-led subjects are the same transient-state noise on narrative
@@ -49,22 +63,65 @@ _LOW_QUALITY_SUBJECT_LEADERS = frozenset({
 # to the whole subject; both can coexist.
 _SUBJECT_ARTICLES = frozenset({"the", "a", "an"})
 
+# Short prepositions/articles/conjunctions that may legitimately appear
+# lowercase strictly *inside* a multi-word proper name (e.g. "Bank of America",
+# "Lord of the Rings"). Never allowed as the trailing token of a subject.
+_PROPER_NAME_CONNECTORS = frozenset({
+    "a", "al", "an", "and", "at", "by", "da", "de", "del", "di", "du",
+    "el", "for", "in", "la", "of", "on", "the", "to", "van", "von",
+})
+
+
+def _episodic_graph_facts_disabled() -> bool:
+    """Return True when pattern-based EpisodicGraph fact extraction is opted out."""
+    return os.environ.get("MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
 
 def _is_low_quality_subject(subject: str) -> bool:
-    """True if `subject` is a pronoun/demonstrative/possessive-led phrase, or
-    an article followed by a common noun, and so should not become a fact
-    triple. An article followed by a capitalised word is a name and passes.
-    See _LOW_QUALITY_SUBJECT_LEADERS and _SUBJECT_ARTICLES."""
-    if not subject:
+    """True if `subject` should not become a fact triple.
+
+    Rejects: multi-line fragments, pronoun/demonstrative/possessive-led phrases
+    (see _LOW_QUALITY_SUBJECT_LEADERS), article-led common-noun phrases (see
+    _SUBJECT_ARTICLES), sentence-word-led phrases ("If such a skill"),
+    subjects ending in a lowercase token ("Unfortunately there", "Actually this"),
+    and phrases that are not proper-noun shaped ("reliable workflow",
+    "stop doing X"). An article followed by a capitalised word is a name and
+    passes on to the proper-noun shape rule."""
+    if not subject or "\n" in subject or "\r" in subject:
         return True
     tokens = [t.strip(".,!?;:'\"") for t in subject.strip().split()]
     tokens = [t for t in tokens if t]
     if not tokens:
         return True
     first = tokens[0].lower()
+    try:
+        from mnemosyne.core.entities import ENTITY_EXTRACTION_STOP_WORDS as _STOP
+    except Exception:
+        _STOP = frozenset()
     if first in _SUBJECT_ARTICLES:
-        return not (len(tokens) > 1 and tokens[1][:1].isupper())
-    return first in _LOW_QUALITY_SUBJECT_LEADERS
+        # The article alone cannot decide ("The Matrix" is a name, "The
+        # silence" is a common noun); the next word settles it here so the
+        # stopword check below never sees the article itself.
+        if len(tokens) < 2 or not tokens[1][:1].isupper():
+            return True
+    elif first in _LOW_QUALITY_SUBJECT_LEADERS:
+        return True
+    elif first in _STOP:
+        return True
+    words = subject.split()
+    # A proper-noun subject must terminate on a capitalized token or digit,
+    # never on a trailing lowercase word/pronoun ("Clearly the system",
+    # "Unfortunately there", "Alice and").
+    if not (words[-1][0].isupper() or words[-1][0].isdigit()):
+        return True
+    # Proper-noun shape: every word starts uppercase / is a digit / is a short
+    # internal name connector (e.g. "of", "the", "and").
+    return not all(
+        w[0].isupper() or w[0].isdigit() or w.lower() in _PROPER_NAME_CONNECTORS
+        for w in words
+    )
 
 
 # Object-side counterpart to _is_low_quality_subject. The four extraction
@@ -198,12 +255,14 @@ class EpisodicGraph:
         else:
             self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.row_factory = sqlite3.Row
         self._owns_connection = conn is None
         self._init_tables()
     
     def _init_tables(self):
         """Initialize episodic graph schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Gists table
@@ -255,7 +314,8 @@ class EpisodicGraph:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type)")
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     # --- Gist Extraction (Rule-based, zero LLM) ---
     
@@ -305,15 +365,21 @@ class EpisodicGraph:
         """Extract participant names and pronouns."""
         # Common name patterns
         name_pattern = r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"
-        names = re.findall(name_pattern, content)
+        names = [(m.start(), m.group(1)) for m in re.finditer(name_pattern, content)]
         
         # Pronouns
         pronoun_pattern = r"\b(I|you|we|they|he|she|it|me|us|them|him|her)\b"
-        pronouns = re.findall(pronoun_pattern, content, re.IGNORECASE)
+        pronouns = [
+            (m.start(), m.group(1))
+            for m in re.finditer(pronoun_pattern, content, re.IGNORECASE)
+        ]
         
-        # Combine and deduplicate
-        participants = list(set(names + pronouns))
-        return participants[:5]  # Cap at 5
+        # Keep the first spelling in text order. Case variants share a lookup
+        # identity and must not consume extra slots before the five-person cap.
+        participants = {}
+        for _, participant in sorted(names + pronouns):
+            participants.setdefault(participant.casefold(), participant)
+        return list(participants.values())[:5]
     
     def _extract_temporal_scope(self, content: str) -> Optional[str]:
         """Extract temporal references."""
@@ -397,6 +463,9 @@ class EpisodicGraph:
         Returns:
             List of Fact objects
         """
+        if _episodic_graph_facts_disabled():
+            return []
+
         facts = []
         # Bound input length so regex backtracking can't stall the
         # ingest pipeline on pathological documents. See class-level
@@ -405,10 +474,11 @@ class EpisodicGraph:
             content = content[: self._EXTRACT_FACTS_MAX_CONTENT_LEN]
 
         # Pattern 1: "X is Y"
-        # The optional article must be a whole word (trailing \s+); the old
+        # The optional article must be a whole word (trailing [ \t]+); the old
         # `(?:a|an|the)?\s*` matched the "a" in "already" and the "the" in
-        # "there", leaving "lready" / "re" as the object.
-        is_pattern = r"\b([A-Z][a-zA-Z\s]+?)\s+is\s+(?:(?:a|an|the)\s+)?([a-zA-Z\s]+?)\b"
+        # "there", leaving "lready" / "re" as the object. Restrict whitespace
+        # to horizontal spaces/tabs so line breaks never splice fragments.
+        is_pattern = r"\b([A-Z][a-zA-Z \t]+?)[ \t]+is[ \t]+(?:(?:a|an|the)[ \t]+)?([a-zA-Z \t]+?)\b"
         for match in re.finditer(is_pattern, content):
             subject = match.group(1).strip()
             obj = match.group(2).strip()
@@ -425,7 +495,7 @@ class EpisodicGraph:
                 ))
         
         # Pattern 2: "X has Y"
-        has_pattern = r"\b([A-Z][a-zA-Z\s]+?)\s+has\s+(?:(?:a|an|the)\s+)?([a-zA-Z\d\s]+?)\b"
+        has_pattern = r"\b([A-Z][a-zA-Z \t]+?)[ \t]+has[ \t]+(?:(?:a|an|the)[ \t]+)?([a-zA-Z\d \t]+?)\b"
         for match in re.finditer(has_pattern, content):
             subject = match.group(1).strip()
             obj = match.group(2).strip()
@@ -442,7 +512,7 @@ class EpisodicGraph:
                 ))
         
         # Pattern 3: "X uses Y"
-        uses_pattern = r"\b([A-Z][a-zA-Z\s]+?)\s+(uses?|using|used)\s+(?:(?:a|an|the)\s+)?([a-zA-Z\s]+?)\b"
+        uses_pattern = r"\b([A-Z][a-zA-Z \t]+?)[ \t]+(uses?|using|used)[ \t]+(?:(?:a|an|the)[ \t]+)?([a-zA-Z \t]+?)\b"
         for match in re.finditer(uses_pattern, content):
             subject = match.group(1).strip()
             obj = match.group(3).strip()
@@ -459,7 +529,7 @@ class EpisodicGraph:
                 ))
         
         # Pattern 4: "X works at Y"
-        works_pattern = r"\b([A-Z][a-zA-Z\s]+?)\s+works?\s+(?:at|for|with)\s+([A-Z][a-zA-Z\s]+?)\b"
+        works_pattern = r"\b([A-Z][a-zA-Z \t]+?)[ \t]+works?[ \t]+(?:at|for|with)[ \t]+([A-Z][a-zA-Z \t]+?)\b"
         for match in re.finditer(works_pattern, content):
             subject = match.group(1).strip()
             obj = match.group(2).strip()
@@ -557,13 +627,20 @@ class EpisodicGraph:
         seen = {memory_id}
 
         for hop in range(1, depth + 1):
-            next_level = set()
+            # A list, not a set (`seen` already dedupes): the next hop is expanded in
+            # discovery order, so results don't depend on string hashing.
+            next_level = []
             for mem in current_level:
                 cursor = self.conn.cursor()
                 if edge_type:
+                    # Unary + keeps the planner off idx_edges_type: ctx dominates, so that
+                    # index reads nearly the whole table. + also drops the column's TEXT
+                    # affinity, hence the CAST. rowid keeps insertion order, which decides
+                    # who claims a shared neighbour.
                     cursor.execute("""
                         SELECT source, target, edge_type, weight FROM graph_edges
-                        WHERE (source = ? OR target = ?) AND edge_type = ? AND weight >= ?
+                        WHERE (source = ? OR target = ?) AND +edge_type = CAST(? AS TEXT) AND weight >= ?
+                        ORDER BY rowid
                     """, (mem, mem, edge_type, min_weight))
                 else:
                     cursor.execute("""
@@ -576,7 +653,7 @@ class EpisodicGraph:
                 for row in rows:
                     neighbor = row["target"] if row["source"] == mem else row["source"]
                     if neighbor not in seen:
-                        next_level.add(neighbor)
+                        next_level.append(neighbor)
                         seen.add(neighbor)
                         results.append({
                             "memory_id": neighbor,
@@ -612,11 +689,11 @@ class EpisodicGraph:
         return facts
     
     def find_gists_by_participant(self, participant: str) -> List[Gist]:
-        """Find all gists involving a participant."""
+        """Find gists by participant, ignoring ASCII case even with case-sensitive LIKE."""
         cursor = self.conn.cursor()
         cursor.execute("""
             SELECT * FROM gists 
-            WHERE participants_json LIKE ?
+            WHERE lower(participants_json) LIKE lower(?)
             ORDER BY timestamp DESC
         """, (f'%"{participant}"%',))
         

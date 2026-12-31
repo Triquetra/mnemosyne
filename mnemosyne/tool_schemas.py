@@ -50,7 +50,9 @@ RECALL_SCHEMA = {
         "50% vector similarity + 30% FTS5 text rank + 20% importance + optional "
         "temporal boost. Tune the per-query weights via vec_weight, fts_weight, "
         "importance_weight (omit or pass null to resolve config.yaml, then environment variables, "
-        "then built-in defaults). Returns ranked results."
+        "then built-in defaults). Optional write-date, source, veracity, and memory_type filters "
+        "narrow ordinary memories; structured MEMORIA supplements remain eligible alongside "
+        "filtered rows. Returns ranked results."
     ),
     "parameters": {
         "type": "object",
@@ -87,6 +89,26 @@ RECALL_SCHEMA = {
                 "type": "boolean",
                 "description": "If true, return a structured per-query recall explain trace. Default false.",
                 "default": False,
+            },
+            "from_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD lower bound (inclusive) on when the memory was WRITTEN (its timestamp), not on the date its content talks about.",
+            },
+            "to_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD upper bound (inclusive) on when the memory was WRITTEN (its timestamp).",
+            },
+            "source": {
+                "type": "string",
+                "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
+            },
+            "veracity": {
+                "type": "string",
+                "description": "Optional exact match on the confidence label recorded at write time: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'. Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
+            },
+            "memory_type": {
+                "type": "string",
+                "description": "Optional exact match on WHAT the content is classified as (e.g. fact, preference, decision, commitment, goal, event, instruction, relationship, context, learning, observation, error, artifact, unknown). Distinct from source (why it was stored). Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
             },
         },
         "required": ["query"],
@@ -255,6 +277,56 @@ VALIDATE_SCHEMA = {
     },
 }
 
+REMEMBER_MEDIA_SCHEMA = {
+    "name": "mnemosyne_remember_media",
+    "description": (
+        "Remember a piece of media: an image, audio clip, video or document. It is "
+        "registered by reference and, when media understanding is enabled, turned into "
+        "located text memories (captions, timed transcript lines, timed video shots, "
+        "document passages by page) that mnemosyne_recall finds like any other memory. "
+        "Pass an https:// URL, a data: URI, a blob:// reference, or an absolute local "
+        "path inside MNEMOSYNE_MEDIA_ALLOWED_PATHS. Status 'unavailable' is a success: "
+        "the media was registered but nothing described it (no model configured, or "
+        "understanding is off)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "ref": {
+                "type": "string",
+                "description": "https:// URL, data: URI, blob://sha256/... reference, or an absolute local path inside MNEMOSYNE_MEDIA_ALLOWED_PATHS.",
+            },
+            "modality": {
+                "type": "string",
+                "enum": ["image", "video", "audio", "document"],
+                "description": "Override the modality inferred from the extension or mime type.",
+            },
+            "mime": {"type": "string", "description": "Media type, e.g. image/png. Optional."},
+            "title": {"type": "string", "description": "Short human title for the media. Optional."},
+            "hint": {
+                "type": "string",
+                "description": (
+                    "Guidance for the describer. For the OpenAI-compatible image adapter, "
+                    "a non-empty hint replaces the entire prompt; it is not appended. "
+                    "The caller must include instructions for the expected JSON response "
+                    "(summary and moments). An empty or omitted hint uses the configured "
+                    "or default prompt template."
+                ),
+            },
+            "max_moments": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Cap on memories created from this media. Default from MNEMOSYNE_MODALITY_MAX_MOMENTS.",
+            },
+            "importance": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+            "scope": {"type": "string", "enum": ["session", "global"], "description": "Defaults to the configured scope."},
+        },
+        "required": ["ref"],
+    },
+}
+
+
 GET_SCHEMA = {
     "name": "mnemosyne_get",
     "description": (
@@ -276,6 +348,8 @@ TRIPLE_ADD_SCHEMA = {
     "description": (
         "Add a temporal fact triple (subject, predicate, object) to the knowledge graph. "
         "Example: ('user', 'prefers', 'neovim'). Use for structured relationships. "
+        "For predicate='occurred_on', when valid_from is provided, valid_from is stored "
+        "as the annotation value and the supplied object is intentionally discarded. "
         "By default a new triple supersedes any prior fact with the same subject+predicate; "
         "set supersede=false for multi-valued facts that should coexist "
         "(e.g. ('user','speaks','English') and ('user','speaks','Spanish'))."
@@ -466,6 +540,8 @@ BATCH_SCHEMA = {
     "description": (
         "Apply multiple Mnemosyne memory mutations atomically in one tool call. "
         "Supported v1 actions: remember, update, forget, invalidate. "
+        "dry_run checks current target eligibility without mutations; not_found hides missing/invisible targets. "
+        "It is a snapshot, not ordered simulation or a promise of later apply success. "
         "All operations are validated before mutation; on failure the whole batch rolls back. "
         "Destructive actions require exact memory IDs. Recall/search/canonical/persona/shared-surface operations are not included in v1."
     ),
@@ -853,6 +929,11 @@ HYGIENE_CLEAN_SCHEMA = {
                 "description": "Override action for all candidates. If 'keep', uses each candidate's suggested_action.",
                 "default": "keep",
             },
+            "force": {
+                "type": "boolean",
+                "description": "Allow explicit delete override when some candidates are not suggested for deletion. Does not replace confirm.",
+                "default": False,
+            },
             "confirm": {
                 "type": "boolean",
                 "description": "Must be true for any modification. If false, performs dry-run only.",
@@ -880,6 +961,7 @@ ALL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     SYNC_PUSH_SCHEMA, SYNC_PULL_SCHEMA, SYNC_STATUS_SCHEMA,
     PERSONA_PROMOTE_SCHEMA, PERSONA_DEMOTE_SCHEMA, PERSONA_LIST_SCHEMA, PERSONA_REINFORCE_SCHEMA,
     HYGIENE_AUDIT_SCHEMA, HYGIENE_CLEAN_SCHEMA,
+    REMEMBER_MEDIA_SCHEMA,
 ]
 
 

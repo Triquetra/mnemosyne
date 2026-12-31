@@ -34,7 +34,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 
 logger = logging.getLogger(__name__)
@@ -72,8 +72,10 @@ class RecallExplainTrace:
     def set_vec_mode(self, mode: str) -> None:
         self.vec_mode = str(mode)
 
-    def set_embedding(self, *, available: bool, computed: bool) -> None:
+    def set_embedding(self, *, available: bool, computed: bool, refusal: Optional[str] = None) -> None:
         self.embedding = {"available": bool(available), "computed": bool(computed)}
+        if refusal:
+            self.embedding["policy_refusal"] = refusal
 
     def add_stage(self, name: str, *, raw_count: int, after_filter_count: int, kept_count: int, fallback_used: bool = False) -> None:
         self.stages.append({
@@ -101,13 +103,21 @@ class RecallExplainTrace:
             return "em_fallback"
         return str(tier)
 
-    def add_ranked_candidates(self, ranked_results: List[Dict[str, Any]], final_results: List[Dict[str, Any]], *, preview_chars: int = 120, max_candidates: int = 50) -> None:
+    def add_ranked_candidates(
+        self,
+        ranked_results: List[Dict[str, Any]],
+        final_results: List[Dict[str, Any]],
+        *,
+        preview_chars: int = 120,
+        max_candidates: int = 50,
+        wm_dense_candidate_ids: Optional[Collection[str]] = None,
+    ) -> None:
         final_ids = {r.get("id") for r in final_results}
         self.truncated_count = max(0, len(ranked_results) - len(final_results))
         for rank, result in enumerate(ranked_results[:max_candidates], start=1):
             kept = result.get("id") in final_ids
             content = str(result.get("content") or "")
-            self.candidates.append({
+            candidate = {
                 "id": result.get("id") if kept else None,
                 "tier": result.get("tier"),
                 "source_path": self._source_path(result),
@@ -123,7 +133,12 @@ class RecallExplainTrace:
                     "final": result.get("score", 0.0),
                 },
                 "content_preview": content[:preview_chars] if kept else None,
-            })
+            }
+            # Membership in the scored WM dense pool before fusion, even if
+            # the corresponding public similarity rounds to zero.
+            if wm_dense_candidate_ids is not None and result.get("tier") == "working":
+                candidate["dense_candidate"] = result.get("id") in wm_dense_candidate_ids
+            self.candidates.append(candidate)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -158,9 +173,9 @@ class _TierStats:
         scoring fallback path (fires when FTS+vec both produced
         zero candidates).
 
-    Sum over tiers per call = total kept rows that recall() emitted
-    (excluding the entity-aware expansion path which is a separate
-    signal source).
+    Tier totals cover the FTS, vector, and empty-pool fallback paths.
+    Episodic Kana supplements appear in Explain. Entity-aware expansion
+    is also outside these tier totals.
     """
     calls_with_hits: int = 0
     total_hits: int = 0

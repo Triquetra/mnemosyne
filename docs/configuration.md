@@ -8,9 +8,37 @@ Mnemosyne is designed to work with zero configuration. All settings have sensibl
 |---|---|---|
 | `MNEMOSYNE_EMBEDDING_API_URL` | `https://openrouter.ai/api/v1` | Custom embedding API endpoint. When unset, the OpenRouter default is used directly; there is no `OPENROUTER_BASE_URL` fallback. Credentialed endpoints must use HTTPS: the client refuses to send `Authorization` over a non-HTTPS URL. |
 | `MNEMOSYNE_EMBEDDING_API_KEY` | `${OPENAI_API_KEY:-}` | Embedding API key. Falls back to `OPENAI_API_KEY`; there is no `OPENROUTER_API_KEY` fallback (set `MNEMOSYNE_EMBEDDING_API_KEY` explicitly if your chat key differs). |
+| `MNEMOSYNE_EMBEDDING_MAX_CHARS` | unset (disabled) | Optional per-input **character** (not token) cap on text sent to the API embedding endpoint or local fastembed. The cap counts the complete prefixed input and keeps its head; every truncation is logged with lengths, never content. Off by default; `0` or a negative value also disables it. Characters do not guarantee a token or memory budget. On small OpenAI-compatible server slots, an oversized request can abort a `reindex` batch with HTTP 400; this cap is an opt-in input limit, not a retry. |
+| `MNEMOSYNE_EMBEDDING_MAX_BYTES` | unset (disabled) | Optional per-input **UTF-8 byte** cap on API and local fastembed inputs, applied after `MNEMOSYNE_EMBEDDING_MAX_CHARS`. It counts the complete prefixed input. The cut never splits a character, lone surrogates are dropped, and truncations are logged without input content. An input the cap would reduce to nothing raises an error rather than sending an empty request. `0`, a negative value, a blank value or an unparsable value disables it; an unparsable value is logged. UTF-8 bytes bound the input itself for byte-level BPE tokenizers but not tokens added by an endpoint or ONNX memory use. |
 | `MNEMOSYNE_JOURNAL_MODE` | `wal` | SQLite journal mode for store connections (the sync client reuses the beam connection, so it inherits the mode too). Valid: `delete`, `truncate`, `persist`, `memory`, `wal`, `off`; the value is trimmed and lower-cased, unset or blank falls back to `wal`, and non-blank invalid values warn and fall back to `wal`. Only `wal` persists in the database file; other modes are per-connection and revert to SQLite's default (`delete`) on reopen, so each connection re-applies the mode. `memory` and `off` remove disk-backed rollback protection and can corrupt the database after a crash. See README for the virtiofs motivation. |
 
+API embedding endpoints require NumPy in the Mnemosyne interpreter, independently of FastEmbed. Install it with `python -m pip install numpy`. If it cannot be imported, diagnostics report embeddings unavailable and direct embedding calls raise a dependency error before sending input. A later successful import restores API embeddings without a restart.
+
 > **Privacy:** embeddings go to a remote API whenever `MNEMOSYNE_EMBEDDING_API_URL` points at a custom (non-OpenRouter) endpoint, the model name is API-shaped (`openai/*`, `text-embedding*`), or `MNEMOSYNE_EMBEDDINGS_VIA_API` is truthy (the last two are what route on the OpenRouter default; no custom URL set means the OpenRouter default); that service receives the text of your memories and of your recall queries for vectorization. For privacy-sensitive or local-first deployments prefer local embeddings (the `[embeddings]` / `[all]` install profiles).
+
+On Apple Silicon, the `embeddings` and `all` extras require ONNX Runtime
+1.21.0 or newer. Published ONNX Runtime 1.21.0 wheels for CPython 3.10–3.13
+are tagged for macOS 13.0. The inspected CPython 3.11 wheel declares macOS
+**13.3** as the ARM64 runtime minimum in its native libraries, so a resolver
+can accept the wheel on systems older than its binaries support. macOS 12
+has no compatible published ONNX Runtime wheel at this floor. For CPython
+3.14, the available Apple Silicon ONNX Runtime wheels are tagged for macOS
+14.0 or later. Check the deployment target for the ONNX Runtime wheel
+selected for your Python version. [Published ONNX Runtime 1.21.0 wheels](https://pypi.org/project/onnxruntime/1.21.0/#files)
+
+For local FastEmbed inference, importing Mnemosyne sets the process-wide
+`ORT_DISABLE_TELEMETRY` default to `1`. A value set explicitly, including `0`
+to allow ONNX Runtime telemetry, takes precedence. If the host initializes
+ONNX Runtime before importing Mnemosyne, set the desired value before that
+initialization because changing it later does not affect the initialized runtime.
+
+Changing either input cap changes future query and document embeddings only.
+Existing stored document vectors are not regenerated. [Reindex the affected
+bank](cli-reference.md#health-and-repair) after changing caps when consistent
+query/document input policy is needed.
+Enhanced recall snapshots both effective caps for the whole request, including
+its cache key and embedding inputs. Changes during a request take effect on the
+next request, so a result cannot be cached under a different cap policy.
 
 ## Data Directory
 
@@ -31,7 +59,10 @@ This path defaults to `~/.hermes/` because Hermes persists that directory across
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_WM_MAX_ITEMS` | `10000` | Maximum **unconsolidated** items in working memory before eviction |
-| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for **unconsolidated** working memory entries |
+| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for working memory. `sleep()` picks up **unconsolidated** entries older than half of it |
+| `MNEMOSYNE_WM_HARD_EXPIRY` | `0` | Opt in to deleting unconsolidated entries older than the TTL. **This deletes content that was never summarised.** Ignored while `config.yaml` exists but is blank or unreadable; never copied into `config.yaml` by seeding or `config migrate` |
+
+Age alone does not delete an entry. Unconsolidated entries stay until `sleep()` summarises them, `forget()` removes them, or their session exceeds `WM_MAX_ITEMS` (oldest first).
 
 Consolidated rows (those stamped `consolidated_at` by `sleep()`) are exempt from both limits. They remain queryable through `recall()` until explicitly removed via `forget()`. This is by design — the E3 additive memory contract guarantees that consolidated content persists.
 
@@ -114,6 +145,13 @@ dropped:
 
 `after_filter_count` ≫ `kept_count` means the gate culled, **not** that the data is missing.
 
+For linear recall, `explain.candidates[].dense_candidate` reports whether a working-memory
+row was in the scored dense pool before fusion. A row can have `dense_candidate: true` and
+`scores.dense: 0.0` if its similarity is zero or rounds to zero. The field is omitted when
+the working-memory dense search does not complete and for candidates from other tiers.
+`explain` is a diagnostic view of one recall, not a stable contract: its fields can change
+between releases.
+
 ### Fixing it
 
 | Variable | Default | Effect |
@@ -178,6 +216,20 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
 
+### Automatic regex extraction and identity capture
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+| `MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS` | Skips automatic pattern-based `EpisodicGraph.extract_facts()` triple extraction into `facts`, `graph_edges`, and `consolidated_facts`. |
+| `MNEMOSYNE_DISABLE_IDENTITY_CAPTURE` | Skips automatic Hermes `[IDENTITY]` turn capture (`_capture_identity_signals`). |
+
+All opt-outs affect future extraction only. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. Each switch controls its own writer independently; LLM extraction uses a separate path. When Hermes identity capture is enabled, it routes through normal write admission (`ignore_patterns` and `write_classifier`).
+
 ## Vector Compression & Embedding Model
 
 ```bash
@@ -206,6 +258,44 @@ MNEMOSYNE_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L
 # Larger FastEmbed E5 multilingual embeddings
 MNEMOSYNE_EMBEDDING_MODEL=intfloat/multilingual-e5-large
 ```
+
+#### Query and document prefixes
+
+Some asymmetric embedding models expect different text prefixes for retrieval
+queries and indexed documents. Mnemosyne exposes two environment-only settings:
+
+| Variable | Default | Applied to |
+|---|---|---|
+| `MNEMOSYNE_EMBEDDING_QUERY_PREFIX` | empty | Every query passed to `embed_query()` |
+| `MNEMOSYNE_EMBEDDING_DOC_PREFIX` | empty | Every document passed to `embed()`, including single-document writes |
+
+Both values are prepended verbatim, so preserve any trailing space required by
+the model. When they are unset or empty, Mnemosyne sends the original text
+unchanged. These variables are read directly from the environment and cannot be
+set in `config.yaml`. When `MNEMOSYNE_EMBEDDING_API_URL` is configured with a
+remote endpoint, prefixed text may be sent to that embedding API;
+privacy-sensitive deployments should remain local-first by using local
+embeddings or a locally hosted endpoint.
+
+For multilingual-E5:
+
+```bash
+export MNEMOSYNE_EMBEDDING_QUERY_PREFIX='query: '
+export MNEMOSYNE_EMBEDDING_DOC_PREFIX='passage: '
+```
+
+For EmbeddingGemma retrieval:
+
+```bash
+export MNEMOSYNE_EMBEDDING_QUERY_PREFIX='task: search result | query: '
+export MNEMOSYNE_EMBEDDING_DOC_PREFIX='title: none | text: '
+```
+
+These are fixed prefixes applied to every query or document. The mechanism added
+by [#401](https://github.com/mnemosyne-oss/mnemosyne/pull/401) does not provide
+automatic model-specific templates, query-type classification, or per-request
+free-form retrieval instructions. Those ideas were discussed as separate future
+work in [#966](https://github.com/mnemosyne-oss/mnemosyne/issues/966).
 
 The embedding dimension resolves in this order: a non-empty explicit `MNEMOSYNE_EMBEDDING_DIM` (positive integer) takes precedence for every model; otherwise Mnemosyne uses its built-in mappings, including the examples below; an unknown model with no explicit dimension **fails loudly at startup** rather than silently assuming 384. Blank/whitespace-only `MNEMOSYNE_EMBEDDING_DIM` is treated as unset (common in Docker Compose and `.env` files).
 
@@ -268,14 +358,20 @@ See [Health and repair](cli-reference.md#health-and-repair) for the `reindex` co
 | `MNEMOSYNE_LLM_N_CTX` | `2048` | Context window size for the local model |
 | `MNEMOSYNE_LLM_MAX_TOKENS` | `2048` | Maximum output tokens per summary |
 | `MNEMOSYNE_LLM_N_THREADS` | `4` | CPU threads for local inference |
-| `MNEMOSYNE_LLM_REPO` | `openbmb/MiniCPM5-1B-GGUF` | HuggingFace repo for GGUF model |
-| `MNEMOSYNE_LLM_FILE` | `MiniCPM5-1B-Q4_K_M.gguf` | GGUF filename |
+| `MNEMOSYNE_LLM_REPO` | `openbmb/MiniCPM5-1B-GGUF` | HuggingFace repo the local GGUF is fetched from. Selects the source only, and works alone by pairing with the default filename. |
+| `MNEMOSYNE_LLM_FILE` | `MiniCPM5-1B-Q4_K_M.gguf` | GGUF filename to load. Selects the artifact only, and works alone by fetching from the default repo. |
 | `MNEMOSYNE_MODEL_CACHE_DIR` | `~/.hermes/mnemosyne/models` | Directory the GGUF model is cached in |
 | `MNEMOSYNE_SLEEP_PROMPT` | *(built-in)* | Optional sleep/consolidation prompt override. Supports `{source}`, `{memories}`, and `{memory_count}` placeholders for language-specific summaries. |
 
 `MNEMOSYNE_LLM_ENABLED=false` disables all LLM-backed consolidation, including Hermes host routing and configured remote endpoints; Mnemosyne then uses its AAAK/no-LLM fallback. The generated [configuration reference](api/configuration.mdx) records the current distinction between this environment gate and the separately declared `config.yaml` key.
 
 When the gate is enabled and neither a usable host backend nor a configured remote endpoint succeeds, Mnemosyne falls back to the local GGUF model. The default `MiniCPM5-1B-Q4_K_M.gguf` model is approximately 656 MB and is cached in `~/.hermes/mnemosyne/models`, or in `MNEMOSYNE_MODEL_CACHE_DIR` when that is set. `sleep()` is synchronous, so the first uncached local fallback can block while it downloads the model from Hugging Face. To avoid a download, set `MNEMOSYNE_LLM_ENABLED=false` for AAAK-only consolidation or pre-cache the GGUF model; a cached local fallback does not require network access.
+
+`MNEMOSYNE_LLM_FILE` and `MNEMOSYNE_LLM_REPO` are resolved as a pair on every call rather than when the module is imported, so a value set later in the process still applies. Each variable works alone: FILE names the artifact, REPO names where to fetch it. If the selected file is already in the cache it is used without any network access; a miss is fetched from REPO when that is set, and from the default repo otherwise. Setting REPO alone downloads the default filename. A blank value counts as unset. Per-call resolution never replaces a model that has already been loaded, and a failed download logs a warning naming the resolved repo, the resolved filename, and the variable to change.
+
+Cache entries are keyed by the pair, not by the filename alone, because two repositories can ship the same filename. The shipped repository keeps the historical flat location, `<cache dir>/<file>`, so existing caches keep working untouched; any other repository is stored under `<cache dir>/.repositories/<sha256 of the repo id>/<file>`. A file cached for one repository therefore cannot satisfy a selection pointing at a different one, and switching repository downloads that repository's artifact once.
+
+A filename containing a parent-directory component is rejected, with an error naming the variable, because it would escape the cache root and could reach another repository's cached artifact. An absolute filename is used exactly as given: it names one specific file, the cache root does not apply to it, and REPO is not consulted. Because an absolute path cannot be fetched by name, a missing one is rejected rather than downloaded.
 
 ### Remote LLM (OpenAI-compatible)
 
@@ -287,10 +383,47 @@ Use a remote model instead of the local MiniCPM5-1B GGUF:
 | `MNEMOSYNE_LLM_API_KEY` | *(none)* | API key for authenticated endpoints |
 | `MNEMOSYNE_LLM_MODEL` | *(none)* | Model identifier sent in requests |
 | `MNEMOSYNE_LLM_TIMEOUT` | `60` | HTTP timeout in seconds for remote LLM calls. Increase for slow proxies or models with long generation times (e.g. `300` for reasoning models routed through local proxies). |
+| `MNEMOSYNE_LLM_EXTRA_BODY` | *(none)* | JSON object merged last into every request body, for provider-specific keys the OpenAI shape has no name for (e.g. `{"thinking":{"type":"disabled"}}` to keep a thinking model from spending the whole `max_tokens` budget on reasoning). Ignored when unset, blank or not a JSON object; `messages`, `model` and `stream` are reserved and dropped from an otherwise valid object. Every rejected case is noted on stderr. Read at module import, so `mnemosyne config set` does not reach it and a change needs a restart. |
+| `MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY` | *(none)* | Same, including the reserved keys and the import-time read, for requests to `MNEMOSYNE_LLM_FALLBACK_MODELS`. |
 
-With `MNEMOSYNE_LLM_ENABLED` enabled, Mnemosyne uses the remote endpoint when no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, and `MNEMOSYNE_FORCE_LOCAL` is not enabled. On failure it falls back to the local GGUF backend, then AAAK encoding.
+With `MNEMOSYNE_LLM_ENABLED` enabled, Mnemosyne uses the remote endpoint when no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, and `MNEMOSYNE_FORCE_LOCAL` is not enabled. A retryable failure from the primary model tries each model in `MNEMOSYNE_LLM_FALLBACK_MODELS` in order first; once every remote candidate has failed it falls back to the local GGUF backend, then AAAK encoding. An empty answer (a 2xx with no answer text) is not retried; it ends the remote stage and `last_llm_failure()` keeps the reason for the AAAK WARNING.
 
 Works with: llama.cpp server, vLLM, Ollama, LM Studio, or any OpenAI-compatible API.
+
+#### Conflict-check request options
+
+When LLM conflict detection is enabled, its prompt contains both memory texts.
+A remote configured conflict endpoint receives those texts over the network;
+SQLite storage and lexical retrieval remain local.
+
+The optional LLM conflict detector keeps its historical **512 output token** default.
+An explicitly set `MNEMOSYNE_LLM_MAX_TOKENS` also applies to conflict checks;
+unset, blank, invalid or non-positive values retain 512 **in the conflict request**.
+The consolidation module retains its separate import-time parsing and 2048
+default. A non-integer value (including whitespace-only input) set before
+`local_llm` is first imported raises `ValueError` there; this can prevent
+`sleep()` from reaching the conflict check. The conflict request's fallback
+does not repair that separate configuration error.
+
+Conflict checks also merge `MNEMOSYNE_LLM_EXTRA_BODY` last into the request,
+including provider-specific options such as `{"thinking":{"type":"disabled"}}`.
+Set the environment-only `MNEMOSYNE_CONFLICT_LLM_EXTRA_BODY` when the conflict
+endpoint needs different provider options. If unset, it inherits the shared
+`MNEMOSYNE_LLM_EXTRA_BODY`. If set, its object **replaces** the shared body;
+`{}` (or a blank value) suppresses the shared body entirely. Invalid overrides
+are ignored without falling back to shared options. This allows a separate
+conflict endpoint to avoid unsupported provider fields while consolidation
+keeps its own settings. The override does not change the token-budget fallback.
+
+As for consolidation, `messages`, `model` and `stream` are reserved and ignored;
+other fields, including `max_tokens`, can override the base request. Blank,
+malformed or non-object JSON is ignored. Nonfinite numbers (`NaN`, `Infinity`,
+`-Infinity`, or an overflowing exponent such as `1e400`) anywhere in the JSON
+cause the entire extra body to be ignored. Rejected options produce a warning
+without logging the supplied values. All three variables are read for each
+conflict request, unlike the consolidation module's import-time settings.
+This does not enable conflict detection, change endpoint selection, or extend
+its existing request deadline.
 
 #### Provider presets
 
@@ -323,6 +456,8 @@ Set `MNEMOSYNE_LLM_MODEL=MiniMax-M2.7` to select the non-default model.
 
 Route consolidation and fact extraction through a host-provided LLM (e.g., Hermes' authenticated `agent.auxiliary_client.call_llm`). Useful for OAuth-backed providers like `openai-codex` that don't fit the URL+API-key remote shape.
 
+For `host_llm_enabled`, a `false` in the active Hermes profile's `memory.mnemosyne` entry always applies, while a `true` there covers the Hermes adapter only. Other adapters follow Core's `config.yaml`, then the environment variable, then the default. Changes apply at the start of the next consolidation run.
+
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_HOST_LLM_ENABLED` | `false` | Opt in to host-adapter routing |
@@ -337,10 +472,12 @@ When the host call fails, the adapter falls back to the local GGUF model rather 
 With `MNEMOSYNE_LLM_ENABLED=true`:
 
 ```text
-0. Host LLM adapter (if MNEMOSYNE_HOST_LLM_ENABLED=true AND a backend is registered)
+0. Host LLM adapter (if host_llm_enabled resolves to true AND a backend is registered)
    ↓ (on failure: skip remote, go to local)
 1. Remote LLM (if no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, AND MNEMOSYNE_FORCE_LOCAL is not enabled)
-   ↓ (on failure)
+   ↓ (on a retryable failure; an empty answer is not retried)
+1b. Each model in MNEMOSYNE_LLM_FALLBACK_MODELS, in order
+   ↓ (on failure of every remote candidate)
 2. Local LLM (llama-cpp-python / ctransformers + MiniCPM5-1B GGUF)
    ↓ (on failure or not installed)
 3. AAAK encoding (keyword-based, no LLM required)
@@ -379,6 +516,12 @@ memory:
 **Type:** `bool` | **Default:** `true`
 
 When `true`, Mnemosyne automatically runs the sleep consolidation cycle (`consolidate_to_episodic()`) on session start and end. This offloads working memories into the episodic tier for long-term storage. Set to `false` if you only want to trigger sleep manually via the `mnemosyne_sleep` tool.
+
+### session_end_consolidation
+
+**Type:** `bool` | **Default:** `true` | **Env:** `MNEMOSYNE_SESSION_END_CONSOLIDATION`
+
+Set to `false` to skip the consolidation run when a Hermes session ends. Auto-sleep, the `mnemosyne_sleep` tool and the reflection budget are not affected. A value in a `config.yaml` takes precedence over the environment variable.
 
 ### sleep_threshold
 

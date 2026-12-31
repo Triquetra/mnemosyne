@@ -12,7 +12,6 @@ Strategies (4 voices):
 Deterministic re-ranker:
 - Combines 4 scores with learned weights
 - No neural network (rule-based weighting)
-- Budget-aware context assembly
 - Diversity penalty (avoid duplicates)
 
 Building on:
@@ -32,7 +31,7 @@ import math
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +46,12 @@ from mnemosyne.core.veracity_consolidation import (
     VeracityConsolidator,
     compute_fact_id,
 )
+
+# How much wider a voice's candidate window gets, once per recall, when
+# near-duplicates leave diversity selection short (#1283). The bound is
+# deliberate: distinct candidates ranked behind it stay out of reach.
+REFILL_FACTOR = 8
+
 
 def _env_disabled(name: str) -> bool:
     """A/B toggle helper: return True iff env var is set to a falsy
@@ -106,6 +111,7 @@ class PolyphonicRecallEngine:
         """
         self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
         self.conn = conn  # may be None -- voices fall back to per-call open
+        self._schema_pending_commit = conn is not None and conn.in_transaction
 
         # Initialize subsystems. Each accepts an optional conn= since
         # 9f96ded; pass through so they share our handle.
@@ -134,6 +140,14 @@ class PolyphonicRecallEngine:
             "fact": 0.25,
             "temporal": 0.15,
         }
+
+    def _ensure_borrowed_schema(self) -> None:
+        """Repair schema setup rolled back by the owner of the connection."""
+        if not self._schema_pending_commit or self.conn is None:
+            return
+        self.graph._init_tables()
+        self.consolidator._init_tables()
+        self._schema_pending_commit = self.conn.in_transaction
     
     def recall(self, query: str, query_embedding: np.ndarray = None,
                top_k: int = 10, context_budget: int = 4000,
@@ -142,7 +156,14 @@ class PolyphonicRecallEngine:
                topic: Optional[str] = None,
                episodic_where: Optional[str] = None,
                episodic_params: Sequence[Any] = (),
-               exclude_captures: Optional[ExclusionSnapshot] = None) -> List[PolyphonicResult]:
+               scope_where: Optional[str] = None,
+               scope_params: Sequence[Any] = (),
+               exclude_captures: Optional[ExclusionSnapshot] = None,
+               extra_voices: Sequence[Sequence[RecallResult]] = (),
+               diversity_score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+               min_results: Optional[int] = None,
+               prune_refill: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
+               ) -> List[PolyphonicResult]:
         """
         Polyphonic recall: all 4 voices in parallel, then combine.
 
@@ -150,7 +171,9 @@ class PolyphonicRecallEngine:
             query: Text query
             query_embedding: Optional pre-computed embedding
             top_k: Number of results to return
-            context_budget: Max tokens for context assembly
+            context_budget: Ignored. It used to trim results by metadata
+                size, which could leave fewer than top_k. It stays in the
+                signature so existing callers keep working.
             default_dense_source_filter: When True (default), the vector
                 voice's working-memory tier applies the default dense-source
                 predicate (exclude raw dialog / honcho sources and
@@ -169,14 +192,40 @@ class PolyphonicRecallEngine:
                 BeamMemory for complete episodic eligibility before bounded
                 vector selection. Standalone callers retain the local
                 supersession/expiry/source fallback.
+            scope_where / scope_params: Trusted session-scope predicate built
+                by BeamMemory, over columns working and episodic memory share.
+                Applied before every working-memory limit and before the fused
+                top-K cut, so rows the caller cannot see never take the place
+                of rows it can. Standalone callers keep the unscoped behavior.
             exclude_captures: Revocable provider-owned WM capture proofs.
                 Exclude working contributions before ranking/dedup/fusion.
                 Untyped graph/fact hits with dual-tier IDs abstain rather than
                 borrowing a working score for an episodic representation.
+            extra_voices: Optional additional ranked voice lists (e.g., gated
+                MEMORIA structured-fact candidates) fused through the same
+                RRF ``_combine_voices`` formula alongside the four built-in
+                voices. Pre-scoped synthetic supplements marked with
+                ``metadata["_memoria_supplement"]`` are retained across
+                ``_drop_out_of_scope`` and carry their content directly for
+                diversity reranking.
+            diversity_score: Optional caller-provided ordering score for
+                diversity selection. Returning None omits an ineligible
+                candidate. Raw RRF scores stay on the returned results.
+            min_results: How many results the caller needs, when it asks for
+                more than that in ``top_k`` to allow for its own filtering.
+                Defaults to ``top_k``. Diversity selection that returns fewer
+                asks each voice that filled its window once more, for
+                ``REFILL_FACTOR`` times the window, and appends unseen
+                candidates up to ``top_k`` (#1283). This changes only the
+                refill trigger, never the selection limit.
+            prune_refill: At the refill limit, the caller may discard rows
+                lost to deduplication once, freeing slots for later candidates
+                from the same window.
 
         Returns:
-            List of PolyphonicResult, sorted by combined score
+            List of PolyphonicResult in diversity selection order
         """
+        self._ensure_borrowed_schema()
         excluded = set()
         if exclude_captures is not None:
             if self.conn is not None:
@@ -187,45 +236,98 @@ class PolyphonicRecallEngine:
                     excluded = resolve_exclusions(conn, exclude_captures)
                 finally:
                     conn.close()
-        graph_results = self._graph_voice(query)
+        # Each voice must be able to supply a full top_k on its own; a fixed
+        # per-voice cap silently short-changes callers asking for more.
+        voice_limit = max(20, top_k)
+        graph_results = (
+            self._graph_voice(query) if scope_where is None else
+            self._graph_voice(query, scope_where=scope_where, scope_params=scope_params)
+        )
         fact_results = self._fact_voice(query)
         if excluded:
             # These voices carry no producing-tier evidence. An ambiguous
             # dual-tier hit must fail open, not rescue a WM score as episodic.
             ambiguous = {r.memory_id for r in graph_results + fact_results} & excluded
             excluded -= ambiguous
-        vector_results = self._vector_voice(
-            query_embedding,
-            default_dense_source_filter=default_dense_source_filter,
-            source=source,
-            topic=topic,
-            episodic_where=episodic_where,
-            episodic_params=episodic_params,
-            **({"excluded_wm_ids": excluded} if excluded else {}),
-        )
-        # Preserve the producing tier of surviving episodic vector hits when
-        # their WM twin was excluded BEFORE vector dedup. This is provenance,
-        # not post-fusion twin rescue. Ordinary explicit recall is unchanged.
-        for result in vector_results:
-            if (result.memory_id in excluded
-                    and result.metadata.get("embedding_tier") == "episodic"):
-                result.metadata["_self_echo_tier"] = "episodic"
-        temporal_results = self._temporal_voice(
-            query, **({"excluded_wm_ids": excluded} if excluded else {})
-        )
-        combined = self._combine_voices(
-            vector_results, graph_results, fact_results, temporal_results
-        )
+        def vector_voice(limit):
+            results = self._vector_voice(
+                query_embedding,
+                default_dense_source_filter=default_dense_source_filter,
+                source=source,
+                topic=topic,
+                episodic_where=episodic_where,
+                episodic_params=episodic_params,
+                limit=limit,
+                scope_where=scope_where,
+                scope_params=scope_params,
+                **({"excluded_wm_ids": excluded} if excluded else {}),
+            )
+            # Preserve the producing tier of surviving episodic vector hits when
+            # their WM twin was excluded BEFORE vector dedup. This is provenance,
+            # not post-fusion twin rescue. Ordinary explicit recall is unchanged.
+            for result in results:
+                if (result.memory_id in excluded
+                        and result.metadata.get("embedding_tier") == "episodic"):
+                    result.metadata["_self_echo_tier"] = "episodic"
+            return results
 
+        def temporal_voice(limit):
+            return self._temporal_voice(
+                query, scope_where=scope_where, scope_params=scope_params, limit=limit,
+                **({"excluded_wm_ids": excluded} if excluded else {})
+            )
+
+        def fuse(vector_results, temporal_results, seen=()):
+            combined = self._combine_voices(
+                vector_results, graph_results, fact_results, temporal_results, *extra_voices
+            )
+            for memory_id in seen:
+                combined.pop(memory_id, None)
+            candidates = set(combined)
+            if scope_where is not None:
+                self._drop_out_of_scope(combined, scope_where, scope_params)
+            return combined, candidates
+
+        vector_results = vector_voice(voice_limit)
+        temporal_results = temporal_voice(voice_limit)
+        combined, seen = fuse(vector_results, temporal_results)
         self._hydrate_result_content(combined)
 
         # Diversity re-rank
-        reranked = self._diversity_rerank(combined, top_k)
+        selected = self._diversity_rerank(combined, top_k, score=diversity_score)
 
-        # Assemble context within budget
-        context = self._assemble_context(reranked, context_budget)
-        
-        return context
+        # Near-duplicates can fill a voice's window and leave selection short
+        # of distinct candidates ranked just behind them (#1283). Each voice
+        # that filled its window is asked once more, for a bounded wider one.
+        # The first pass stands and keeps its scores. The wider lists are
+        # fused once; only candidates the first pass never saw are kept, each
+        # scored at its true rank in those lists, and appended up to top_k
+        # where the diversity rule accepts them. Beam's top_k already
+        # includes spare candidates for filtering and cross-tier dedup.
+        needed = top_k if min_results is None else min(min_results, top_k)
+        widen_vector = len(vector_results) >= voice_limit
+        widen_temporal = len(temporal_results) >= voice_limit
+        if len(selected) >= needed or not (widen_vector or widen_temporal):
+            return selected
+        refill_limit = voice_limit * REFILL_FACTOR
+        first_fallback = self.last_call_fallback.copy()
+        try:
+            if widen_vector:
+                vector_results = vector_voice(refill_limit)
+            if widen_temporal:
+                temporal_results = temporal_voice(refill_limit)
+            refill, _ = fuse(vector_results, temporal_results, seen)
+            self._hydrate_result_content(refill, strict=True)
+            return self._diversity_rerank(
+                refill, top_k, score=diversity_score, accepted=selected,
+                prune_at_limit=prune_refill)
+        except sqlite3.Error:
+            # A failed optional refill must not discard the successful pass.
+            return selected
+        finally:
+            # Each vector call resets its flags. Report fallback on either pass.
+            for tier, used in first_fallback.items():
+                self.last_call_fallback[tier] |= used
 
     def _legacy_episodic_vector_voice(
         self,
@@ -236,8 +338,9 @@ class PolyphonicRecallEngine:
         topic=None,
         episodic_where=None,
         episodic_params=(),
+        limit=20,
     ):
-        """Scan eligible vec rows, retaining only their top-20 hits."""
+        """Scan eligible vec rows, retaining only their top-``limit`` hits."""
         import heapq
         from mnemosyne.core.beam import (
             EM_VEC_ADMIT,
@@ -311,7 +414,7 @@ class PolyphonicRecallEngine:
                     },
                 )
 
-        return heapq.nlargest(20, candidates(), key=lambda result: result.score)
+        return heapq.nlargest(limit, candidates(), key=lambda result: result.score)
 
     def _vector_voice(
         self,
@@ -322,6 +425,9 @@ class PolyphonicRecallEngine:
         episodic_where: Optional[str] = None,
         episodic_params: Sequence[Any] = (),
         excluded_wm_ids: Optional[Set[str]] = None,
+        limit: int = 20,
+        scope_where: Optional[str] = None,
+        scope_params: Sequence[Any] = (),
     ) -> List[RecallResult]:
         """
         Voice 1: Dense semantic similarity over WM + EM.
@@ -357,7 +463,7 @@ class PolyphonicRecallEngine:
         Dedups across WM/EM by `memory_id` keeping the
         higher-similarity occurrence -- without this, a memory that
         exists in both tiers post-E3 would be double-counted in RRF
-        and silently cap unique candidates below `top_k=20`.
+        and silently cap unique candidates below `limit`.
 
         A/B toggle: `MNEMOSYNE_VOICE_VECTOR=0` disables this voice for
         ablation experiments. Returns empty so RRF fusion sees no
@@ -458,6 +564,7 @@ class PolyphonicRecallEngine:
                             topic=topic,
                             episodic_where=episodic_where,
                             episodic_params=episodic_params,
+                            limit=limit,
                         )
                         by_id.update((r.memory_id, r) for r in legacy_results)
                         # A successful vec scan is authoritative even when
@@ -610,6 +717,7 @@ class PolyphonicRecallEngine:
                                     topic=topic,
                                     episodic_where=episodic_where,
                                     episodic_params=episodic_params,
+                                    limit=limit,
                                 )
                                 by_id.update(
                                     (r.memory_id, r) for r in exact_results
@@ -748,6 +856,9 @@ class PolyphonicRecallEngine:
             echo_clause, echo_params = exclusion_sql(excluded_wm_ids, "wm.id")
             wm_dense_predicate += echo_clause
             wm_dense_params.extend(echo_params)
+            if scope_where is not None:
+                wm_dense_predicate += f" AND {scope_where}"
+                wm_dense_params.extend(scope_params)
             try:
                 wm_rows = conn.execute(
                     f"""
@@ -804,12 +915,13 @@ class PolyphonicRecallEngine:
             # WM tier always uses numpy cosine today (no sqlite-vec
             # WM index exists), so WM is never a degraded path here.
             self.last_call_fallback["em"] = not em_consumed_via_vec_episodes
-            return results[:20]
+            return results[:limit]
         finally:
             if own_conn:
                 conn.close()
     
-    def _graph_voice(self, query: str) -> List[RecallResult]:
+    def _graph_voice(self, query: str, scope_where: Optional[str] = None,
+                     scope_params: Sequence[Any] = ()) -> List[RecallResult]:
         """
         Voice 2: Episodic graph traversal.
 
@@ -829,13 +941,15 @@ class PolyphonicRecallEngine:
         entities = self._extract_entities(query)
 
         results = []
-        seed_ids = set()
+        # A dict, not a set: seeds are walked in discovery order so the traversal
+        # (and which seed claims a shared neighbour) does not depend on string hashing.
+        seed_ids = {}
         for entity in entities:
             # Find gists mentioning this entity
             gists = self.graph.find_gists_by_participant(entity)
             for gist in gists:
                 gist_mid = gist.id.replace("gist_", "")
-                seed_ids.add(gist_mid)
+                seed_ids[gist_mid] = None
                 results.append(RecallResult(
                     memory_id=gist_mid,
                     score=0.6,  # Base graph score
@@ -847,7 +961,7 @@ class PolyphonicRecallEngine:
             facts = self.graph.find_facts_by_subject(entity)
             for fact in facts:
                 fact_mid = fact.id.split("_")[-1] if "_" in fact.id else fact.id
-                seed_ids.add(fact_mid)
+                seed_ids[fact_mid] = None
                 results.append(RecallResult(
                     memory_id=fact_mid,
                     score=fact.confidence * 0.5,
@@ -855,21 +969,37 @@ class PolyphonicRecallEngine:
                     metadata={"entity": entity, "fact": f"{fact.subject} {fact.predicate} {fact.object}"}
                 ))
 
+        # Pruned seeds cannot become output rows through another seed's walk.
+        seed_exclusion_ids = set(seed_ids)
+        if scope_where is not None and seed_ids:
+            # Gists/facts have no shared scope column. Resolve their derived
+            # memory IDs against both backing tiers before they can influence
+            # traversal or fusion. Visibility and active validity must hold
+            # on the same backing row; two ineligible tier copies cannot
+            # supply one half each. Unscoped standalone calls are unchanged.
+            eligible = {mid: PolyphonicResult(mid, 0.0, {}, {}) for mid in seed_ids}
+            self._drop_out_of_scope(eligible, scope_where, scope_params, require_active=True)
+            seed_ids = {mid: None for mid in seed_ids if mid in eligible}
+            results = [result for result in results if result.memory_id in seed_ids]
+
         # Graph traversal: from seed memory IDs, walk edges to
         # discover indirectly related memories (ctx edges only,
         # moderate weight threshold to avoid noise).
-        traversed_ids = set()
+        traversed = {}
         for seed_id in seed_ids:
             related = self.graph.find_related_memories(
                 seed_id, depth=2, edge_type="ctx", min_weight=0.3
             )
             for rel in related:
                 mid = rel["memory_id"]
-                if mid not in traversed_ids and mid not in seed_ids:
-                    traversed_ids.add(mid)
-                    results.append(RecallResult(
+                if mid in seed_exclusion_ids:
+                    continue
+                score = 0.4 / rel["depth"]  # Score decays with hop distance
+                previous = traversed.get(mid)
+                if previous is None or score > previous.score:
+                    traversed[mid] = RecallResult(
                         memory_id=mid,
-                        score=0.4 / rel["depth"],  # Score decays with hop distance
+                        score=score,
                         voice="graph_traversal",
                         metadata={
                             "seed": seed_id,
@@ -877,8 +1007,9 @@ class PolyphonicRecallEngine:
                             "depth": rel["depth"],
                             "weight": rel["weight"],
                         }
-                    ))
+                    )
 
+        results.extend(traversed.values())
         return results
     
     def _fact_voice(self, query: str) -> List[RecallResult]:
@@ -930,7 +1061,10 @@ class PolyphonicRecallEngine:
         
         return results
     
-    def _temporal_voice(self, query: str, excluded_wm_ids=None) -> List[RecallResult]:
+    def _temporal_voice(self, query: str, excluded_wm_ids=None,
+                        scope_where: Optional[str] = None,
+                        scope_params: Sequence[Any] = (),
+                        limit: int = 20) -> List[RecallResult]:
         """
         Voice 4: Time-aware scoring.
 
@@ -972,32 +1106,62 @@ class PolyphonicRecallEngine:
             if not cursor.fetchone():
                 return []
 
-            # Get memories from last 7 days
-            week_ago = (datetime.now() - timedelta(days=7)).isoformat()
+            # Get memories from last 7 days. working_memory.timestamp is naive UTC
+            # (the beam writers stamp datetime.now(timezone.utc).replace(tzinfo=None)),
+            # so the cutoff has to be naive UTC too — a local `now` compares a UTC string
+            # against a local one and the window shifts by the host offset. #1094.
+            #
+            # julianday() rather than a raw `timestamp > ?`: these are TEXT columns, so a
+            # TEXT comparison orders an offset-bearing row by its written digits rather than
+            # by its instant, which gets both window membership and pre-LIMIT chronology
+            # wrong for mixed-format rows.
+            #
+            # The cost is a full scan: julianday() is not indexable under idx_wm_timestamp,
+            # so the plan degrades from SEARCH USING INDEX to SCAN + temp B-tree. Measured
+            # locally on 50k rows, median of 20 runs: 4.7 ms against 0.013 ms for the raw
+            # form. That is the accepted price — #1094 requires the instant-correct
+            # behaviour, and an expression index on julianday(timestamp) would restore the
+            # SEARCH but is a schema migration, which is not authorised here.
+            # tests/test_temporal_query_plan.py pins this plan and this budget on a synthetic
+            # 50k fixture — a regression guard, not an execution bound. If an expression index
+            # ever lands, the plan assertion flips to SEARCH and that test is the thing to
+            # revisit.
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            week_ago = (now_utc - timedelta(days=7)).isoformat()
             echo_clause, echo_params = exclusion_sql(excluded_wm_ids)
+            if scope_where is not None:
+                echo_clause += f" AND {scope_where}"
+                echo_params = [*echo_params, *scope_params]
             cursor.execute(f"""
                 SELECT id, content, timestamp, importance
                 FROM working_memory
-                WHERE timestamp > ? {echo_clause}
-                ORDER BY timestamp DESC
-                LIMIT 20
-            """, (week_ago, *echo_params))
+                WHERE julianday(timestamp) > julianday(?) {echo_clause}
+                ORDER BY julianday(timestamp) DESC
+                LIMIT ?
+            """, (week_ago, *echo_params, limit))
 
             results = []
             for row in cursor.fetchall():
-                # Calculate temporal score. Timestamps may be naive-local
-                # (production writers) or aware-UTC (imports/migrations):
-                # normalize to naive before subtracting or fromisoformat
-                # raises 'can't subtract offset-naive and offset-aware'.
+                # Calculate temporal score. A naive value is UTC (the storage contract
+                # that #1087 settled for canonical_facts, and what beam.py writes here);
+                # an aware value is normalised to UTC rather than to local. Converting to
+                # local with a bare astimezone() then subtracting local `now` is the same
+                # value on both sides, so it looks right — but a row stamped at UTC reads
+                # as if it were `offset` hours older than it is, and the ranking is off by
+                # exactly the host offset. #1094.
                 try:
-                    row_dt = datetime.fromisoformat(row["timestamp"])
+                    stamp = row["timestamp"]
+                    # Python 3.10 does not accept the ISO UTC Z suffix.
+                    if isinstance(stamp, str) and stamp.endswith("Z"):
+                        stamp = stamp[:-1] + "+00:00"
+                    row_dt = datetime.fromisoformat(stamp)
                 except (TypeError, ValueError):
                     continue
                 if row_dt.tzinfo is not None:
-                    row_dt = row_dt.astimezone().replace(tzinfo=None)
-                age = datetime.now() - row_dt
+                    row_dt = row_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                age = datetime.now(timezone.utc).replace(tzinfo=None) - row_dt
                 age_days = age.total_seconds() / 86400
-                temporal_score = np.exp(-age_days / 7)  # 7-day half-life
+                temporal_score = np.exp(-age_days / 7)  # 7-day time constant (unchanged)
 
                 results.append(RecallResult(
                     memory_id=row["id"],
@@ -1016,11 +1180,34 @@ class PolyphonicRecallEngine:
         import re
         # Simple capitalized word extraction
         entities = re.findall(r'\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b', text)
-        return list(set(entities))
+        return list(dict.fromkeys(entities))
     
-    def _hydrate_result_content(self, results: Dict[str, PolyphonicResult]) -> None:
-        """Attach source content before applying content-based diversity ranking."""
+    def _drop_out_of_scope(self, results: Dict[str, PolyphonicResult],
+                           scope_where: str, scope_params: Sequence[Any], *,
+                           require_active: bool = False) -> None:
+        """Remove memories outside the caller's scope before the fused cut.
+
+        Graph and fact hits come from stores with no session column, so they
+        are checked here against the memory rows they name. An id stays when
+        any tier holding it is in scope. Ids with no memory row in either tier
+        (consolidated facts, gists) are removed too: BeamMemory can only
+        resolve memory rows, so they would hold a slot and then be discarded.
+        Graph seeds additionally require an unsuperseded, unexpired backing
+        row in that same scope. Minimal standalone schemas without validity
+        columns retain their existing visibility-only behavior.
+        """
         if not results:
+            return
+
+        # Pre-scoped synthetic supplements (e.g., gated MEMORIA facts) do not
+        # live in working_memory or episodic_memory and have already enforced
+        # session/liveness scoping.
+        prescoped_ids = {
+            mid for mid, res in results.items()
+            if res.metadata.get("_memoria_supplement")
+        }
+        memory_ids = tuple(mid for mid in results if mid not in prescoped_ids)
+        if not memory_ids:
             return
 
         if self.conn is not None:
@@ -1032,22 +1219,89 @@ class PolyphonicRecallEngine:
             own_conn = True
 
         try:
-            memory_ids = tuple(results)
-            placeholders = ", ".join("?" for _ in memory_ids)
+            in_scope, out_of_scope = set(), set()
+            now_iso = datetime.now(timezone.utc).isoformat()
             for table in ("working_memory", "episodic_memory"):
-                try:
-                    rows = conn.execute(
-                        f"SELECT id, content FROM {table} WHERE id IN ({placeholders})",
-                        memory_ids,
-                    ).fetchall()
-                except sqlite3.OperationalError:
+                # A standalone engine may point at a store without one of the
+                # tiers; any other failure must surface, or foreign rows would
+                # silently fill the fused cut again.
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone() is None:
                     continue
-                for row in rows:
-                    result = results.get(row["id"])
-                    tier = "working" if table == "working_memory" else "episodic"
-                    if (result is not None and not result.content
-                            and result.metadata.get("_self_echo_tier", tier) == tier):
-                        result.content = row["content"] or ""
+                visible = f"({scope_where})"
+                visible_params = list(scope_params)
+                if require_active:
+                    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    if "superseded_by" in columns:
+                        visible += " AND superseded_by IS NULL"
+                    if "valid_until" in columns:
+                        visible += " AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))"
+                        visible_params.append(now_iso)
+                # Chunked under SQLite's bound-variable limit, as the vec scans do.
+                for offset in range(0, len(memory_ids), 900):
+                    chunk = memory_ids[offset : offset + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT id, ({visible}) AS visible FROM {table} "
+                        f"WHERE id IN ({placeholders})",
+                        (*visible_params, *chunk),
+                    ).fetchall()
+                    for row in rows:
+                        (in_scope if row["visible"] else out_of_scope).add(row["id"])
+            for memory_id in set(memory_ids) - in_scope:
+                del results[memory_id]
+        finally:
+            if own_conn:
+                conn.close()
+
+    def _hydrate_result_content(
+        self, results: Dict[str, PolyphonicResult], *, strict: bool = False
+    ) -> None:
+        """Attach source content before applying content-based diversity ranking."""
+        if not results:
+            return
+
+        memory_ids = tuple(
+            mid for mid, res in results.items()
+            if not res.metadata.get("_memoria_supplement")
+        )
+        if not memory_ids:
+            return
+
+        if self.conn is not None:
+            conn = self.conn
+            own_conn = False
+        else:
+            conn = sqlite3.connect(str(self.db_path))
+            conn.row_factory = sqlite3.Row
+            own_conn = True
+
+        try:
+            for table in ("working_memory", "episodic_memory"):
+                tier = "working" if table == "working_memory" else "episodic"
+                # Chunked under SQLite's bound-variable limit, as the vec scans do.
+                for offset in range(0, len(memory_ids), 900):
+                    chunk = memory_ids[offset : offset + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    try:
+                        rows = conn.execute(
+                            f"SELECT id, content FROM {table} WHERE id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        # Standalone stores may lack a tier. A failed read of an
+                        # existing tier must abort refill before diversity ranking.
+                        if strict and conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                        ).fetchone() is not None:
+                            raise
+                        break
+                    for row in rows:
+                        result = results.get(row["id"])
+                        if (result is not None and not result.content
+                                and result.metadata.get("_self_echo_tier", tier) == tier):
+                            result.content = row["content"] or ""
         finally:
             if own_conn:
                 conn.close()
@@ -1095,35 +1349,62 @@ class PolyphonicRecallEngine:
 
         return combined
     
-    def _diversity_rerank(self, results: Dict[str, PolyphonicResult],
-                         top_k: int) -> List[PolyphonicResult]:
+    def _diversity_rerank(
+        self, results: Dict[str, PolyphonicResult], top_k: int, *,
+        score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+        accepted: Sequence[PolyphonicResult] = (),
+        prune_at_limit: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
+    ) -> List[PolyphonicResult]:
         """
         Re-rank with diversity penalty.
         
         Penalize results that are too similar to already-selected ones.
+        ``accepted`` results are kept first and count toward ``top_k``.
         """
-        # Sort by combined score
-        sorted_results = sorted(
-            results.values(),
-            key=lambda x: x.combined_score,
-            reverse=True
-        )
+        if score is None:
+            sorted_results = sorted(results.values(), key=lambda row: row.combined_score, reverse=True)
+        else:
+            scored = []
+            for result in results.values():
+                weighted_score = score(result)
+                if weighted_score is not None:
+                    scored.append((weighted_score, result))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            sorted_results = [result for _, result in scored]
         
-        selected = []
+        selected = list(accepted)
+        # Word sets are built once per selected result: rebuilding them for
+        # every pair made this loop dominate recall at large top_k.
+        selected_words = [self._content_words(result) for result in selected]
         for result in sorted_results:
             if len(selected) >= top_k:
-                break
+                if prune_at_limit is None:
+                    break
+                # A single summary can displace more than Beam's spare slots.
+                # Compact once, then resume at the next unexamined candidate.
+                selected = prune_at_limit(selected)
+                prune_at_limit = None
+                if len(selected) >= top_k:
+                    break
+                # Keep checking diversity against the original batch too:
+                # later rows can change which side of a summary link wins.
             
             # Check diversity against selected
+            words = self._content_words(result)
             is_diverse = True
-            for sel in selected:
-                similarity = self._estimate_similarity(result, sel)
-                if similarity > 0.8:  # Too similar
+            for sel_words in selected_words:
+                # Jaccard can never exceed min/max of the set sizes, and float
+                # division is monotone, so this skip cannot change a verdict.
+                small, large = sorted((len(words), len(sel_words)))
+                if not small or small / large <= 0.8:
+                    continue
+                if self._jaccard(words, sel_words) > 0.8:  # Too similar
                     is_diverse = False
                     break
             
             if is_diverse:
                 selected.append(result)
+                selected_words.append(words)
         
         return selected
     
@@ -1135,43 +1416,22 @@ class PolyphonicRecallEngine:
         dominates the candidate set, causing MMR diversity reranking to
         discard all but one result (#389).
         """
-        content_a = (a.content or a.metadata.get("content") or "").lower().split()
-        content_b = (b.content or b.metadata.get("content") or "").lower().split()
+        return self._jaccard(self._content_words(a), self._content_words(b))
 
-        if not content_a or not content_b:
+    @staticmethod
+    def _content_words(result: PolyphonicResult) -> Set[str]:
+        return set((result.content or result.metadata.get("content") or "").lower().split())
+
+    @staticmethod
+    def _jaccard(set_a: Set[str], set_b: Set[str]) -> float:
+        if not set_a or not set_b:
             return 0.0
-
-        set_a = set(content_a)
-        set_b = set(content_b)
-        intersection = set_a & set_b
-        union = set_a | set_b
-
-        return len(intersection) / len(union) if union else 0.0
-    
-    def _assemble_context(self, results: List[PolyphonicResult],
-                         budget: int) -> List[PolyphonicResult]:
-        """
-        Assemble context within token budget.
-        
-        Approximate 4 chars per token.
-        """
-        current_chars = 0
-        selected = []
-        
-        for result in results:
-            # Estimate result size
-            result_chars = len(str(result.metadata)) + 100
-            
-            if current_chars + result_chars > budget * 4:
-                break
-            
-            selected.append(result)
-            current_chars += result_chars
-        
-        return selected
+        shared = len(set_a & set_b)
+        return shared / (len(set_a) + len(set_b) - shared)
     
     def get_stats(self) -> Dict:
         """Get engine statistics."""
+        self._ensure_borrowed_schema()
         # vector voice now queries memory_embeddings directly; surface
         # the count of embedded rows as the vector-voice signal-of-life.
         # /review caught the pre-fix behavior of returning 0 whenever

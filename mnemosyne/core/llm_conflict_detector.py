@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 from pathlib import Path
 
 from mnemosyne.core.cost_log import log_cost
+from mnemosyne.core.user_agent import application_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,60 @@ class _NoConflictRedirects(HTTPRedirectHandler):
         return None
 
 
+def _reject_json_constant(_value: str) -> None:
+    """Reject non-standard JSON numeric constants before transport selection."""
+    raise ValueError("Non-standard JSON number")
+
+
+def _finite_json_float(text: str) -> float:
+    """Parse JSON decimals while refusing overflow to a nonfinite float."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite JSON number")
+    return value
+
+
+def _conflict_request_options() -> dict:
+    """Use explicit provider options, retaining the conflict-check default."""
+    raw_tokens = os.environ.get("MNEMOSYNE_LLM_MAX_TOKENS", "").strip()
+    max_tokens = 512
+    if raw_tokens:
+        try:
+            max_tokens = int(raw_tokens)
+            if max_tokens <= 0:
+                raise ValueError
+        except ValueError:
+            logger.warning("Conflict detection: invalid MNEMOSYNE_LLM_MAX_TOKENS; using 512.")
+            max_tokens = 512
+    options = {"max_tokens": max_tokens}
+    body_variable = "MNEMOSYNE_LLM_EXTRA_BODY"
+    raw_body = os.environ.get("MNEMOSYNE_CONFLICT_LLM_EXTRA_BODY")
+    if raw_body is None:
+        raw_body = os.environ.get("MNEMOSYNE_LLM_EXTRA_BODY", "")
+    else:
+        body_variable = "MNEMOSYNE_CONFLICT_LLM_EXTRA_BODY"
+    raw_body = raw_body.strip()
+    if not raw_body:
+        return options
+    try:
+        extra = json.loads(
+            raw_body,
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float,
+        )
+    except ValueError:
+        logger.warning("Conflict detection: invalid %s; ignoring it.", body_variable)
+        return options
+    if not isinstance(extra, dict):
+        logger.warning("Conflict detection: %s must be an object; ignoring it.", body_variable)
+        return options
+    reserved = {"messages", "model", "stream"}
+    if reserved.intersection(extra):
+        logger.warning("Conflict detection: reserved fields in %s were ignored.", body_variable)
+    options.update({key: value for key, value in extra.items() if key not in reserved})
+    return options
+
+
 def _call_conflict_llm_with_retry(
     prompt: str, *, deadline: Optional[float] = None,
 ) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
@@ -95,7 +150,10 @@ def _call_conflict_llm_with_retry(
         has_httpx = False
 
     url = f"{CONFLICT_LLM_BASE_URL}/chat/completions"
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": application_user_agent(),
+    }
     if CONFLICT_LLM_API_KEY:
         headers["Authorization"] = f"Bearer {CONFLICT_LLM_API_KEY}"
 
@@ -106,6 +164,8 @@ def _call_conflict_llm_with_retry(
         "temperature": 0.0,
         "response_format": {"type": "json_object"} if "gemini" in CONFLICT_LLM_MODEL.lower() or "gpt" in CONFLICT_LLM_MODEL.lower() else None
     }
+
+    payload.update(_conflict_request_options())
 
     max_retries = 2
     backoff_factor = 2.0
@@ -175,12 +235,18 @@ def validate_conflict_pair(
     session_id: str,
     db_path: Optional[Path] = None,
     *, deadline: Optional[float] = None,
-) -> Tuple[bool, float, Optional[str]]:
+) -> Tuple[bool, float, Optional[str], str]:
     """
     Use an LLM to validate if older_content is contradicted/superseded by newer_content.
     
     Returns:
-        Tuple[is_conflict (bool), confidence (float), correct_fact (str)]
+        Tuple[is_conflict (bool), confidence (float), correct_fact (str),
+        status (str)]. ``status`` is ``"valid"`` only when a verdict was
+        actually parsed from the provider response; every other outcome
+        (unavailable response, invalid response type, malformed JSON,
+        exception) is ``status="failed"`` — a validation failure that
+        callers must not treat as a negative verdict (e.g. persist it in a
+        reject cache), and which a later run may retry.
     """
     prompt = f"""You are an advanced agentic memory consolidation engine. Your task is to analyze two memories and determine if they represent a factual contradiction or a conflict (where the newer memory corrects, updates, or overrides the older one).
 
@@ -202,11 +268,11 @@ You must respond ONLY with a valid JSON object matching this schema:
 """
     result = _call_conflict_llm_with_retry(prompt, deadline=deadline)
     if not result:
-        return False, 0.0, None
+        return False, 0.0, None, "failed"
 
     raw_response, actual_prompt_tokens, actual_completion_tokens = result
     if not isinstance(raw_response, str):
-        return False, 0.0, None
+        return False, 0.0, None, "failed"
 
     # Strip markdown code blocks if any
     clean_json = raw_response.strip()
@@ -255,8 +321,8 @@ You must respond ONLY with a valid JSON object matching this schema:
         except Exception as log_exc:
             logger.debug("Failed to record conflict cost (%s)", type(log_exc).__name__)
 
-        return is_conflict, confidence, correct_fact
+        return is_conflict, confidence, correct_fact, "valid"
     except Exception as exc:
         logger.warning("Conflict detection: failed to parse LLM JSON output (%s)", type(exc).__name__)
-        return False, 0.0, None
+        return False, 0.0, None, "failed"
 

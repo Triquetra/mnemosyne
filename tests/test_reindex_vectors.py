@@ -8,13 +8,22 @@ working. Also checks that --dry-run writes nothing.
 """
 from __future__ import annotations
 
+import json
+import os
+import signal
 import sqlite3
+import struct
+import subprocess
+import sys
 import tempfile
+import zlib
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from mnemosyne.core.beam import BeamMemory, reindex_vectors, _effective_vec_type
+import mnemosyne.core.beam as beam_module
+from mnemosyne.core.beam import BeamMemory, reindex_vectors, _effective_vec_type, _mib
 import mnemosyne.core.embeddings as E
 
 
@@ -178,8 +187,14 @@ def test_reindex_does_not_mask_working_vec_write_failure(tmp_path, monkeypatch):
         reindex_vectors(beam.conn)
 
 
-def test_reindex_real_commits_deferred_working_batches_before_next_embedding(tmp_path, monkeypatch):
-    """Deferred BEAM writes must be committed before the next embedding request."""
+def test_reindex_commits_once_at_the_end_even_when_commits_are_deferred(tmp_path, monkeypatch):
+    """The rebuild is one transaction: every embedding batch runs inside it and a
+    single real commit lands at the end, even when BEAM defers ordinary commits.
+
+    #603 required the rebuild to really commit despite ``_defer_commit``. #1075
+    tightened that to exactly one commit: a commit per batch is what left a
+    half-rebuilt store behind when a run was interrupted.
+    """
     beam = _reindex_fixture_beam(tmp_path, working=2)
     observed_transactions = []
     real_commits = []
@@ -204,14 +219,14 @@ def test_reindex_real_commits_deferred_working_batches_before_next_embedding(tmp
     result = reindex_vectors(beam.conn, batch_size=1)
 
     assert result["working_memory_reindexed"] == 2
-    assert observed_transactions == [False, False]
-    assert real_commits == [True, True]
+    assert observed_transactions == [True, True]
+    assert real_commits == [True]
+    assert beam.conn._defer_commit is True
     assert not beam.conn.in_transaction
 
 
 def test_reindex_success_rebuilds_exact_source_vectors_and_recalls_target(tmp_path, monkeypatch):
     """A deterministic core rebuild maps every derived vector back to its source row."""
-    import json
     import numpy as np
     import mnemosyne.core.beam as beam_module
 
@@ -368,6 +383,626 @@ def test_reindex_rebuilds_all_vector_stores_at_active_dim():
         assert isinstance(results, list)
 
 
+# ---------------------------------------------------------------------------
+# #1075: an interrupted reindex must leave the store exactly as it was.
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fake_embedder(salt, *, fail_on_call=None):
+    """Deterministic unit vectors per (salt, text); optionally die on call N."""
+    np = pytest.importorskip("numpy")
+    calls = []
+
+    def embed(contents):
+        calls.append(len(contents))
+        if fail_on_call is not None and len(calls) == fail_on_call:
+            raise OSError("simulated interruption")
+        vectors = []
+        for text in contents:
+            rng = np.random.default_rng(zlib.crc32(f"{salt}:{text}".encode()))
+            vector = rng.standard_normal(E.EMBEDDING_DIM)
+            vectors.append((vector / np.linalg.norm(vector)).tolist())
+        return vectors
+
+    return embed
+
+
+def _open_fresh(db_path):
+    """A brand-new connection, as a restarted process would open."""
+    conn = sqlite3.connect(db_path)
+    if beam_module._SQLITE_VEC_AVAILABLE:
+        conn.enable_load_extension(True)
+        beam_module.sqlite_vec.load(conn)
+    return conn
+
+
+def _store_state(db_path):
+    """Everything a reindex writes, read through a fresh connection."""
+    conn = _open_fresh(db_path)
+    try:
+        state = {
+            "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
+            "regime": beam_module._classify_vec_store_regime(conn),
+            "quick_check": conn.execute("PRAGMA quick_check").fetchone()[0],
+            "memory_embeddings": conn.execute(
+                "SELECT memory_id, embedding_json, model FROM memory_embeddings "
+                "ORDER BY memory_id"
+            ).fetchall(),
+            "binary_vector": conn.execute(
+                "SELECT id, binary_vector FROM episodic_memory ORDER BY id"
+            ).fetchall(),
+        }
+        for table in ("vec_episodes", "vec_working", "vec_facts"):
+            ddl = _ddl(conn, table)
+            state[table] = ddl
+            if ddl:
+                state[f"{table} rows"] = conn.execute(
+                    f"SELECT rowid, embedding FROM {table} ORDER BY rowid"
+                ).fetchall()
+        return state
+    finally:
+        conn.close()
+
+
+def _seeded_store(tmp_path, monkeypatch):
+    """3 working + 3 episodic rows, fully reindexed once with 'old' vectors."""
+    beam = _reindex_fixture_beam(tmp_path, working=3, episodic=3)
+    if not beam_module._vec_available(beam.conn) and beam_module._mib is None:
+        pytest.skip("no episodic vector backend in this build")
+    monkeypatch.setattr(E, "available", lambda: True)
+    monkeypatch.setattr(E, "embed", _fake_embedder("old"))
+    reindex_vectors(beam.conn, batch_size=2)
+    return beam
+
+
+@pytest.mark.parametrize("new_dim", [False, True], ids=["same-dim", "new-dim"])
+@pytest.mark.parametrize(
+    "fail_on_call", [1, 2, 4], ids=["first-batch", "second-batch", "last-episodic-batch"]
+)
+def test_interrupted_reindex_leaves_the_store_untouched(
+    tmp_path, monkeypatch, fail_on_call, new_dim
+):
+    """#1075: the destructive rebuild used to commit before the first batch, so
+    an interruption left emptied vec tables and a cleared marker on a store
+    that still passed quick_check. Now nothing lands until the whole run does:
+    a fresh connection must read back the pre-reindex store byte for byte."""
+    beam = _seeded_store(tmp_path, monkeypatch)
+    db_path = str(tmp_path / "m.db")
+    before = _store_state(db_path)
+    if beam_module._vec_available(beam.conn):
+        assert before["regime"] == "pure"
+        assert before["vec_working rows"] and before["vec_episodes rows"]
+    assert before["quick_check"] == "ok"
+    if new_dim:
+        # A model swap: the rebuild would recreate the vec tables at a new dim.
+        monkeypatch.setattr(E, "EMBEDDING_DIM", E.EMBEDDING_DIM + 64)
+    monkeypatch.setattr(E, "embed", _fake_embedder("new", fail_on_call=fail_on_call))
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        reindex_vectors(beam.conn, batch_size=2)
+
+    assert not beam.conn.in_transaction
+    assert _store_state(db_path) == before
+
+
+@pytest.mark.parametrize("new_dim", [False, True], ids=["same-dim", "new-dim"])
+def test_completed_reindex_sets_marker_and_covers_every_row(tmp_path, monkeypatch, new_dim):
+    """The success path still ends committed, marked, and fully covered."""
+    beam = _seeded_store(tmp_path, monkeypatch)
+    db_path = str(tmp_path / "m.db")
+    before = _store_state(db_path)
+    dim = E.EMBEDDING_DIM + 64 if new_dim else E.EMBEDDING_DIM
+    if new_dim:
+        monkeypatch.setattr(E, "EMBEDDING_DIM", dim)
+    monkeypatch.setattr(E, "embed", _fake_embedder("new"))
+    seen = []
+
+    result = reindex_vectors(
+        beam.conn, batch_size=2, progress=lambda store, done, total: seen.append((store, done, total))
+    )
+
+    assert result["status"] == "reindexed"
+    assert (result["working_memory_reindexed"], result["episodic_memory_reindexed"]) == (3, 3)
+    assert seen == [
+        ("working_memory", 2, 3), ("working_memory", 3, 3),
+        ("episodic_memory", 2, 3), ("episodic_memory", 3, 3),
+    ]
+    assert not beam.conn.in_transaction
+    after = _store_state(db_path)
+    assert after["quick_check"] == "ok"
+    assert after["memory_embeddings"] != before["memory_embeddings"]
+    assert len(after["memory_embeddings"]) == 3
+    if beam_module._vec_available(beam.conn):
+        assert after["user_version"] & beam_module._VEC_NORM_BIT
+        assert after["regime"] == "pure"
+        assert len(after["vec_working rows"]) == 3
+        assert len(after["vec_episodes rows"]) == 3
+        for table in ("vec_episodes", "vec_working", "vec_facts"):
+            assert f"[{dim}]" in after[table]
+    if beam_module._mib is not None:
+        assert all(row[1] is not None for row in after["binary_vector"])
+        assert after["binary_vector"] != before["binary_vector"]
+
+
+_KILL_ON_SECOND_BATCH = """
+import os, signal, sys
+import mnemosyne.core.embeddings as E
+from mnemosyne.core.beam import BeamMemory, reindex_vectors
+
+calls = []
+
+def embed(contents):
+    calls.append(1)
+    if len(calls) == 2:
+        os.kill(os.getpid(), signal.SIGKILL)  # mid-rebuild, no cleanup possible
+    return [[0.5] * E.EMBEDDING_DIM for _ in contents]
+
+E.available = lambda: True
+E.embed = embed
+beam = BeamMemory(session_id="reindex-failure", db_path=sys.argv[1])
+reindex_vectors(beam.conn, batch_size=2)
+"""
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs SIGKILL")
+def test_sigkilled_reindex_leaves_the_store_untouched_and_is_repeatable(tmp_path, monkeypatch):
+    """The report's scenario: the process is killed while embedding. SQLite must
+    discard the uncommitted rebuild on the next open, and a rerun must finish."""
+    beam = _seeded_store(tmp_path, monkeypatch)
+    db_path = str(tmp_path / "m.db")
+    before = _store_state(db_path)
+    beam.conn.close()
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _KILL_ON_SECOND_BATCH, db_path],
+        cwd=_REPO_ROOT,
+        env={**os.environ, "MNEMOSYNE_NO_EMBEDDINGS": "1"},
+        capture_output=True,
+        timeout=300,
+    )
+    assert proc.returncode == -signal.SIGKILL, proc.stderr.decode()
+
+    assert _store_state(db_path) == before
+
+    rerun = BeamMemory(session_id="reindex-failure", db_path=db_path)
+    monkeypatch.setattr(E, "embed", _fake_embedder("new"))
+    result = reindex_vectors(rerun.conn, batch_size=2)
+    assert result["status"] == "reindexed"
+    after = _store_state(db_path)
+    assert after["memory_embeddings"] != before["memory_embeddings"]
+    if beam_module._vec_available(rerun.conn):
+        assert after["regime"] == "pure"
+        assert len(after["vec_working rows"]) == 3
+        assert len(after["vec_episodes rows"]) == 3
+
+
+def test_reindex_reports_a_held_write_lock_before_any_embedding(tmp_path, monkeypatch):
+    """The rebuild takes the write lock up front, so a competing writer fails it
+    immediately and clearly instead of after minutes of embedding."""
+    beam = _reindex_fixture_beam(tmp_path, working=1)
+    embed_calls = []
+    monkeypatch.setattr(E, "available", lambda: True)
+    monkeypatch.setattr(E, "embed", lambda contents: embed_calls.append(contents))
+    holder = sqlite3.connect(str(tmp_path / "m.db"), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        beam.conn.execute("PRAGMA busy_timeout = 50")
+        with pytest.raises(RuntimeError, match="write lock.*Nothing was changed"):
+            reindex_vectors(beam.conn)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    assert embed_calls == []
+    assert not beam.conn.in_transaction
+
+@pytest.mark.skipif(_mib is None, reason="binary episodic writer unavailable")
+@pytest.mark.parametrize("factory_kind", ["tuple", "row", "dict"])
+@pytest.mark.parametrize("connection_kind", ["beam", "bare"])
+@pytest.mark.parametrize("use_vec", [True, False])
+@pytest.mark.parametrize("callback_error", [None, RuntimeError, KeyboardInterrupt])
+def test_reindex_progress_keeps_callers_row_factory(
+    tmp_path, monkeypatch, factory_kind, connection_kind, use_vec, callback_error
+):
+    """Progress queries use the caller's rows, including when progress aborts."""
+    beam = _reindex_fixture_beam(tmp_path, working=1, episodic=1)
+    conn = beam.conn
+    if use_vec and not beam_module._vec_available(conn):
+        pytest.skip("sqlite-vec unavailable")
+    if connection_kind == "bare":
+        conn.close()
+        conn = sqlite3.connect(str(tmp_path / "m.db"))
+        if use_vec:
+            import sqlite_vec
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+    if not use_vec:
+        monkeypatch.setattr(beam_module, "_vec_available", lambda _conn: False)
+        monkeypatch.setattr(beam_module, "_wm_vec_available", lambda _conn: False)
+    factory = {
+        "tuple": None,
+        "row": sqlite3.Row,
+        "dict": lambda cursor, row: dict(zip((col[0] for col in cursor.description), row)),
+    }[factory_kind]
+    conn.row_factory = factory
+    seen_texts = []
+    seen_progress = []
+
+    def embed(contents):
+        seen_texts.extend(contents)
+        return [[0.1] * E.EMBEDDING_DIM for _ in contents]
+
+    def progress(store, done, total):
+        assert conn.row_factory is factory
+        row = conn.execute("SELECT 1 AS probe").fetchone()
+        if factory_kind == "dict":
+            assert row.get("probe") == 1
+        elif factory_kind == "row":
+            assert row["probe"] == 1
+        else:
+            assert row == (1,)
+        seen_progress.append((store, done, total))
+        if callback_error:
+            raise callback_error("progress interrupted")
+
+    monkeypatch.setattr(E, "available", lambda: True)
+    monkeypatch.setattr(E, "embed", embed)
+    try:
+        if callback_error:
+            with pytest.raises(callback_error, match="progress interrupted"):
+                reindex_vectors(conn, batch_size=1, progress=progress)
+        else:
+            plan = reindex_vectors(conn, batch_size=1, progress=progress)
+            assert plan["status"] == "reindexed"
+            assert seen_progress == [("working_memory", 1, 1), ("episodic_memory", 1, 1)]
+            assert seen_texts == ["working source 0", "episodic source 0"]
+        assert conn.row_factory is factory
+        conn.row_factory = None
+        assert conn.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0] == (
+            0 if callback_error else 1
+        )
+        assert conn.execute(
+            "SELECT binary_vector IS NOT NULL FROM episodic_memory"
+        ).fetchone()[0] == (0 if callback_error else 1)
+        if use_vec:
+            for table in ("vec_working", "vec_episodes"):
+                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == (
+                    0 if callback_error else 1
+                )
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("factory_kind", ["tuple", "row", "dict"])
+@pytest.mark.parametrize("exit_kind", ["dry_run", "embedding_failure", "unavailable"])
+def test_reindex_restores_factory_on_non_success_exits(
+    tmp_path, monkeypatch, factory_kind, exit_kind
+):
+    """A plan or failed rebuild preserves the caller's connection and store."""
+    beam = _reindex_fixture_beam(tmp_path, working=1, episodic=1)
+    db_path = tmp_path / "m.db"
+    before = _store_state(db_path)
+    beam.conn.close()
+    conn = _open_fresh(db_path)
+    factory = {
+        "tuple": None,
+        "row": sqlite3.Row,
+        "dict": lambda cur, row: dict(zip((col[0] for col in cur.description), row)),
+    }[factory_kind]
+    conn.row_factory = factory
+    monkeypatch.setattr(E, "available", lambda: exit_kind != "unavailable")
+
+    def fail_embedding(_contents):
+        raise OSError("synthetic embedding failure")
+
+    monkeypatch.setattr(E, "embed", fail_embedding)
+    try:
+        if exit_kind == "dry_run":
+            plan = reindex_vectors(conn, dry_run=True)
+            assert plan["dry_run"] is True
+        else:
+            with pytest.raises(RuntimeError):
+                reindex_vectors(conn)
+        assert conn.row_factory is factory
+        row = conn.execute("SELECT 1 AS probe").fetchone()
+        if factory_kind == "tuple":
+            assert row == (1,)
+        elif factory_kind == "dict":
+            assert row.get("probe") == 1
+        elif factory_kind == "row":
+            assert row["probe"] == 1
+        assert not conn.in_transaction
+        assert _store_state(db_path) == before
+    finally:
+        conn.close()
+
+
+def test_reindex_works_with_a_bare_sqlite3_connect_row_factory_unset(
+    tmp_path, monkeypatch
+):
+    """Reproduces the live incident (2026-10-30, twice): a standalone caller runs
+    ``sqlite3.connect(path)`` (default ``row_factory=None`` → plain tuples) into
+    ``reindex_vectors``, which indexes rows by column name. Before the fix the
+    first ``working_memory`` embedding batch crashed with
+    ``TypeError: tuple indices must be integers or slices, not str`` AFTER the
+    vec tables had already been dropped and recreated inside the rebuild's
+    transaction, which is rolled back on failure. reindex_vectors now adopts
+    sqlite3.Row indexing internally when the caller left the factory unset.
+    """
+    import mnemosyne.core.beam as beam_module
+
+    db_path = tmp_path / "m.db"
+    beam = BeamMemory(session_id="bare-conn", db_path=db_path)
+    beam.conn.execute(
+        "INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance) "
+        "VALUES ('ep1', 'episodic source harbor signal', 'test', "
+        "'2026-01-01T00:00:00', 'bare-conn', 0.5)"
+    )
+    beam.conn.commit()
+    if not beam_module._vec_available(beam.conn):
+        pytest.skip("sqlite-vec vec tables unavailable in this build")
+    beam.conn.close()  # release the BeamMemory connection before the bare one opens
+
+    bare = sqlite3.connect(str(db_path))  # row_factory left at None, like the live heredoc
+    # Load sqlite-vec exactly like BeamMemory.__init__ does: without the
+    # vec0 module the bare connection can neither rebuild nor even SELECT
+    # from the vec0 virtual tables.
+    import sqlite_vec
+    bare.enable_load_extension(True)
+    sqlite_vec.load(bare)
+    monkeypatch.setattr(E, "available", lambda: True)
+    dim = int(E.EMBEDDING_DIM)
+    seen_calls = []
+
+    def _spy_embed(contents):
+        seen_calls.append(contents)
+        return [[0.1] * dim]
+
+    monkeypatch.setattr(E, "embed", _spy_embed)
+
+    plan = reindex_vectors(bare)  # must not raise the tuple-index TypeError
+    assert plan["status"] == "reindexed"
+    assert plan["episodic_memory_reindexed"] == 1
+    assert bare.execute("SELECT COUNT(*) FROM vec_episodes").fetchone()[0] == 1
+
+    # embedder received the SOURCE text (not a repr or a row object)
+    assert seen_calls, "embedder was never invoked"
+    assert seen_calls == [["episodic source harbor signal"]]
+    # the vec row landed on the SOURCE episodic rowid
+    src_rowid = bare.execute(
+        "SELECT rowid FROM episodic_memory WHERE id = 'ep1'").fetchone()[0]
+    assert bare.execute("SELECT rowid FROM vec_episodes").fetchone()[0] == src_rowid
+
+    # a caller with their OWN compatible factory keeps it after the rebuild
+    bare.row_factory = lambda cur, row: dict(zip(
+        [d[0] for d in cur.description], row))
+    plan2 = reindex_vectors(bare)
+    assert plan2["status"] == "reindexed"
+    assert isinstance(bare.execute("SELECT id FROM episodic_memory LIMIT 1").fetchone(), dict)
+    bare.close()
+
+
+
+
+
 if __name__ == "__main__":  # allow direct execution without pytest
     test_reindex_rebuilds_all_vector_stores_at_active_dim()
     print("ok")
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_type"), [("int8", "float32"), ("float32", "int8")]
+)
+def test_explicit_conversion_rebuilds_exact_vectors_in_both_native_tiers(
+    tmp_path, monkeypatch, source_type, target_type
+):
+    memory = _seeded_store(tmp_path, monkeypatch)
+    conn = memory.conn
+    if not beam_module._vec_available(conn):
+        pytest.skip("sqlite-vec unavailable")
+    reindex_vectors(conn, target_vec_type=source_type)
+    tiers = {"vec_working": "working_memory", "vec_episodes": "episodic_memory"}
+    sources = {
+        table: dict(conn.execute(f"SELECT rowid, content FROM {source_table}"))
+        for table, source_table in tiers.items()
+    }
+    vectors = {}
+    for position, content in enumerate(text for rows in sources.values() for text in rows.values()):
+        unit = [0.0] * E.EMBEDDING_DIM
+        unit[position] = 1.0
+        vectors[content] = unit
+    monkeypatch.setattr(E, "embed", lambda contents: [vectors[text] for text in contents])
+
+    for table in tiers:
+        assert f"embedding {source_type}[" in _ddl(conn, table)
+
+    result = reindex_vectors(conn, target_vec_type=target_type, batch_size=2)
+    assert result["status"] == "reindexed"
+    with closing(_open_fresh(tmp_path / "m.db")) as rebuilt:
+        assert rebuilt.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        for table, rows in sources.items():
+            assert f"embedding {target_type}[" in _ddl(rebuilt, table)
+            assert dict(rebuilt.execute(f"SELECT rowid, content FROM {tiers[table]}")) == rows
+            assert len(rows) == 3
+            stored = dict(rebuilt.execute(f"SELECT rowid, embedding FROM {table}"))
+            assert stored.keys() == rows.keys()
+            for rowid, content in rows.items():
+                vector = vectors[content]
+                if target_type == "int8":
+                    encoded = rebuilt.execute(
+                        "SELECT vec_quantize_int8(?, 'unit')", (json.dumps(vector),)
+                    ).fetchone()[0]
+                    query = "vec_int8(?)"
+                else:
+                    encoded = struct.pack(f"<{len(vector)}f", *vector)
+                    query = "?"
+                assert stored[rowid] == encoded
+                match = rebuilt.execute(
+                    f"SELECT rowid FROM {table} WHERE embedding MATCH {query} AND k = 1",
+                    (encoded,),
+                ).fetchone()
+                assert match == (rowid,)
+
+
+def test_interrupted_explicit_conversion_restores_vectors_and_schema(tmp_path, monkeypatch):
+    memory = _seeded_store(tmp_path, monkeypatch)
+    if not beam_module._vec_available(memory.conn):
+        pytest.skip("sqlite-vec unavailable")
+    path = tmp_path / "m.db"
+    before = _store_state(path)
+    monkeypatch.setattr(E, "embed", _fake_embedder("other", fail_on_call=2))
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        reindex_vectors(memory.conn, target_vec_type="int8", batch_size=2)
+    assert _store_state(path) == before
+
+
+def test_conversion_plan_reports_each_native_table_without_writing(tmp_path, capsys):
+    from mnemosyne.cli import cmd_reindex
+
+    path = tmp_path / "mixed.db"
+    with closing(_open_fresh(path)) as conn:
+        if not beam_module._SQLITE_VEC_AVAILABLE:
+            pytest.skip("sqlite-vec unavailable")
+        conn.executescript(
+            "CREATE VIRTUAL TABLE vec_working USING vec0(embedding float32[8]);"
+            "CREATE VIRTUAL TABLE vec_episodes USING vec0(embedding int8[8]);"
+        )
+    before = path.read_bytes()
+    cmd_reindex(["--db", str(path), "--dry-run", "--vec-type", "float32"])
+    output = capsys.readouterr().out
+    assert "vec_working: float32[8] -> float32[" in output
+    assert "vec_episodes: int8[8] -> float32[" in output
+    assert "vec_facts: missing -> float32[" in output
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_conversion_prompt_shows_rebuild_plan_before_confirmation(tmp_path, monkeypatch, capsys):
+    from mnemosyne.cli import cmd_reindex
+
+    path = tmp_path / "mixed.db"
+    with closing(_open_fresh(path)) as conn:
+        if not beam_module._SQLITE_VEC_AVAILABLE:
+            pytest.skip("sqlite-vec unavailable")
+        conn.executescript(
+            "CREATE VIRTUAL TABLE vec_working USING vec0(embedding float32[8]);"
+            "CREATE VIRTUAL TABLE vec_episodes USING vec0(embedding int8[8]);"
+        )
+    before = path.read_bytes()
+    monkeypatch.setattr(E, "_DEFAULT_MODEL", "prompt-test-model")
+    monkeypatch.setattr(E, "EMBEDDING_DIM", 16)
+
+    def decline(_prompt):
+        output = capsys.readouterr().out
+        assert "model: prompt-test-model" in output
+        assert "dim: 16" in output
+        assert "vec_working: float32[8] -> float32[16]" in output
+        assert "vec_episodes: int8[8] -> float32[16]" in output
+        return "n"
+
+    monkeypatch.setattr("builtins.input", decline)
+    cmd_reindex(["--db", str(path), "--vec-type", "float32"])
+    assert "Aborted." in capsys.readouterr().out
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_conversion_cli_verifies_recoverable_backup_before_rebuilding(
+    tmp_path, monkeypatch, capsys
+):
+    from mnemosyne.cli import cmd_reindex
+    from mnemosyne.dr.recovery import restore_backup
+
+    memory = _seeded_store(tmp_path, monkeypatch)
+    if not beam_module._vec_available(memory.conn):
+        pytest.skip("sqlite-vec unavailable")
+    path = tmp_path / "m.db"
+    before = _store_state(path)
+    target = "int8" if "float32" in before["vec_episodes"] else "float32"
+    assert memory.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    memory.conn.close()
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setenv("MNEMOSYNE_BACKUP_DIR", str(backup_dir))
+
+    cmd_reindex(["--db", str(path), "--vec-type", target, "--yes"])
+
+    output = capsys.readouterr().out
+    assert "Backup verified" in output
+    assert f"converted to {target}" in output
+    archives = list(backup_dir.rglob("*.gz"))
+    assert len(archives) == 1
+    recovered = tmp_path / "recovered.db"
+    restore_backup(archives[0], db_path=recovered)
+    assert _store_state(recovered) == before
+    assert f"embedding {target}[" in _store_state(path)["vec_episodes"]
+
+
+def test_invalid_conversion_backup_aborts_before_rebuild(tmp_path, monkeypatch, capsys):
+    from mnemosyne.cli import cmd_reindex
+    from mnemosyne.dr import recovery
+
+    memory = _seeded_store(tmp_path, monkeypatch)
+    if not beam_module._vec_available(memory.conn):
+        pytest.skip("sqlite-vec unavailable")
+    path = tmp_path / "m.db"
+    before = _store_state(path)
+    assert memory.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    memory.conn.close()
+    backup = tmp_path / "broken.db.gz"
+    backup.write_bytes(b"not a recoverable archive")
+    monkeypatch.setattr(recovery, "create_backup", lambda **kwargs: {"backup_path": backup})
+    monkeypatch.setattr(E, "embed", lambda *_args: pytest.fail("embedding ran before backup validation"))
+
+    with pytest.raises(SystemExit) as aborted:
+        cmd_reindex(["--db", str(path), "--vec-type", "float32", "--yes"])
+
+    assert aborted.value.code == 1
+    assert "Backup metadata sidecar not found" in capsys.readouterr().err
+    assert _store_state(path) == before
+
+
+_EXIT_DURING_CONVERSION = """
+import os, sys
+import mnemosyne.core.embeddings as embeddings
+from mnemosyne.cli import cmd_reindex
+
+batches = 0
+
+def embed(contents):
+    global batches
+    batches += 1
+    if batches == 2:
+        os._exit(73)
+    return [[0.5] * embeddings.EMBEDDING_DIM for _ in contents]
+
+embeddings.available = lambda: True
+embeddings.embed = embed
+cmd_reindex([
+    "--db", sys.argv[1], "--vec-type", sys.argv[2], "--batch-size", "2", "--yes",
+])
+"""
+
+
+def test_conversion_cli_recovers_when_process_exits_after_first_batch(tmp_path, monkeypatch):
+    memory = _seeded_store(tmp_path, monkeypatch)
+    if not beam_module._vec_available(memory.conn):
+        pytest.skip("sqlite-vec unavailable")
+    path = tmp_path / "m.db"
+    before = _store_state(path)
+    target = "int8" if "float32" in before["vec_episodes"] else "float32"
+    assert memory.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    memory.conn.close()
+    backup_dir = tmp_path / "backups"
+    proc = subprocess.run(
+        [sys.executable, "-c", _EXIT_DURING_CONVERSION, str(path), target],
+        cwd=_REPO_ROOT,
+        env={**os.environ, "MNEMOSYNE_BACKUP_DIR": str(backup_dir)},
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 73, proc.stderr.decode()
+    assert len(list(backup_dir.rglob("*.gz"))) == 1
+    assert _store_state(path) == before

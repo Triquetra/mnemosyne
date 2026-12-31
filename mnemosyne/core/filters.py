@@ -19,7 +19,7 @@ For v1 this is deterministic only — no LLM calls.  The ``classify_memory_write
 function returns a structured ``WriteDecision`` that callers inspect before
 persisting.
 
-Config is read from env vars (mirroring the pattern in ``beam.py``):
+Config is resolved through the central runtime config reader:
 
 - ``MNEMOSYNE_IGNORE_PATTERNS`` — newline- or comma-separated regex patterns
 - ``MNEMOSYNE_WRITE_CLASSIFIER`` — ``off`` (default), ``warn``, or ``strict``
@@ -32,12 +32,54 @@ unchanged.  ``warn`` proceeds with the write but returns decision metadata.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
+
+from mnemosyne.core.config import get_config
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WritePolicySnapshot:
+    """Immutable write policy resolved from one config generation."""
+
+    ignore_patterns: Tuple[str, ...]
+    classifier_mode: str
+
+
+class _WritePolicyExemption:
+    """Opaque capability for trusted in-process writers.
+
+    Exemptions are identity-based rather than caller-selected strings. Python
+    callers can still pass the legacy ``_write_kind`` keyword, but values such
+    as ``"restore"`` and ``"system_derived"`` no longer grant privileges.
+    """
+
+
+_RESTORE_WRITE_CAPABILITY = _WritePolicyExemption()
+_SYSTEM_DERIVED_WRITE_CAPABILITY = _WritePolicyExemption()
+_WRITE_POLICY_EXEMPT_CAPABILITIES = (
+    _RESTORE_WRITE_CAPABILITY,
+    _SYSTEM_DERIVED_WRITE_CAPABILITY,
+)
+_active_write_policy: ContextVar[Optional[WritePolicySnapshot]] = ContextVar(
+    "mnemosyne_write_policy", default=None
+)
+
+
+def is_write_policy_exempt(write_kind: object) -> bool:
+    """Return whether ``write_kind`` is a trusted internal capability."""
+
+    return any(
+        write_kind is capability
+        for capability in _WRITE_POLICY_EXEMPT_CAPABILITIES
+    )
 
 # ---------------------------------------------------------------------------
 # Curated default patterns
@@ -181,6 +223,17 @@ SECRET_LABELED_PATTERNS: List[tuple] = [
     ("env_secret_assignment", r"(?i)^\s*(?:DB_PASS|SECRET_KEY|AUTH_TOKEN|API_SECRET)\s*="),
 ]
 
+# A sentence boundary is either a CJK terminator or an ASCII terminator at
+# whitespace/end-of-content. The latter avoids treating dots in paths,
+# versions, or identifiers as sentence boundaries while still recognizing
+# both ``. `` and line-ending ``.``.
+_SENTENCE_BOUNDARY_RE = re.compile(r"[。！？]|[.!?](?=\s|\Z)")
+
+
+def _count_sentence_boundaries(content: str) -> int:
+    """Count sentence-ending punctuation without treating arbitrary dots as prose."""
+    return len(_SENTENCE_BOUNDARY_RE.findall(content))
+
 # Compiled pattern cache
 _compiled_noise: Optional[List[re.Pattern]] = None
 _compiled_secrets: Optional[List[tuple]] = None  # list of (label, compiled_regex)
@@ -274,6 +327,69 @@ def _load_classifier_mode() -> str:
         logger.warning("Unknown MNEMOSYNE_WRITE_CLASSIFIER=%r, defaulting to 'off'", mode)
         return "off"
     return mode
+
+
+def _normalize_classifier_mode(raw: object) -> str:
+    mode = str(raw or "off").strip().lower()
+    if mode not in ("off", "warn", "strict"):
+        logger.warning("Unknown write classifier mode; defaulting to 'off'")
+        return "off"
+    return mode
+
+
+def _coerce_patterns(raw: object) -> Tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(pattern).strip() for pattern in raw if str(pattern).strip())
+    return tuple(_parse_patterns(str(raw or "")))
+
+
+def resolve_write_policy() -> WritePolicySnapshot:
+    """Resolve ``config.yaml > env > default`` exactly once."""
+    values = get_config().get_many({
+        "ignore_patterns": "",
+        "write_classifier": "off",
+    })
+    return WritePolicySnapshot(
+        ignore_patterns=_coerce_patterns(values["ignore_patterns"]),
+        classifier_mode=_normalize_classifier_mode(values["write_classifier"]),
+    )
+
+
+def make_write_policy(
+    ignore_patterns: object, classifier_mode: object
+) -> WritePolicySnapshot:
+    """Build a normalized immutable snapshot from already-resolved values."""
+    return WritePolicySnapshot(
+        ignore_patterns=_coerce_patterns(ignore_patterns),
+        classifier_mode=_normalize_classifier_mode(classifier_mode),
+    )
+
+
+def current_write_policy() -> WritePolicySnapshot:
+    """Return the enclosing operation snapshot, or resolve a new one."""
+    return _active_write_policy.get() or resolve_write_policy()
+
+
+def active_write_policy() -> Optional[WritePolicySnapshot]:
+    """Return the active operation snapshot without resolving a new policy."""
+    return _active_write_policy.get()
+
+
+@contextmanager
+def write_policy_operation(
+    policy: Optional[WritePolicySnapshot] = None,
+) -> Iterator[WritePolicySnapshot]:
+    """Keep all writes in one public operation on one policy snapshot."""
+    existing = _active_write_policy.get()
+    if existing is not None:
+        yield existing
+        return
+    snapshot = policy or resolve_write_policy()
+    token = _active_write_policy.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _active_write_policy.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +489,7 @@ def classify_memory_write(
     line_count = content.count("\n") + 1
     if line_count > 50 and len(content) > 1000:
         # Check if it looks like structured text (has sentences)
-        sentences = content.count(". ")
+        sentences = _count_sentence_boundaries(content)
         if sentences < line_count * 0.1:
             return WriteDecision(
                 action="reject", target="none",
@@ -444,3 +560,74 @@ def should_remember(
         return True, decision
 
     return True, decision
+
+
+def admit_memory_write(
+    content: str,
+    *,
+    write_kind: object = "public",
+    policy: Optional[WritePolicySnapshot] = None,
+) -> Tuple[bool, WriteDecision]:
+    """Common admission boundary for content-persistence gateways."""
+    if is_write_policy_exempt(write_kind):
+        return True, WriteDecision(action="allow", target="memory")
+    snapshot = policy or current_write_policy()
+    return should_remember(
+        content,
+        ignore_patterns=list(snapshot.ignore_patterns),
+        classifier_mode=snapshot.classifier_mode,
+    )
+
+
+def _metadata_write_candidates(metadata: object) -> Iterator[Tuple[str, Tuple[object, ...]]]:
+    pending = [(metadata, (), False)]
+    active = set()
+    while pending:
+        value, keys, leaving = pending.pop()
+        if leaving:
+            active.remove(id(value))
+        elif isinstance(value, (dict, list, tuple)):
+            if id(value) in active:
+                raise ValueError("Circular reference detected")
+            active.add(id(value))
+            pending.append((value, keys, True))
+            if isinstance(value, dict):
+                for field, item in reversed(value.items()):
+                    if isinstance(field, str):
+                        yield field, ()
+                    pending.append((item, keys + (field,), False))
+            else:
+                pending.extend((item, keys, False) for item in reversed(value))
+        elif isinstance(value, str):
+            yield value, keys
+        elif keys:
+            # Use the JSON spelling for numbers, including subclasses.
+            if isinstance(value, int) and not isinstance(value, bool):
+                number = int.__repr__(value)
+            elif isinstance(value, float) and math.isfinite(value):
+                number = float.__repr__(value)
+            else:
+                continue
+            for key in keys:
+                if isinstance(key, str):
+                    yield f"{key}={number}", ()
+
+
+def admit_memory_metadata(
+    metadata: object,
+    *,
+    write_kind: object = "public",
+    policy: Optional[WritePolicySnapshot] = None,
+) -> bool:
+    if not metadata or is_write_policy_exempt(write_kind):
+        return True
+    snapshot = policy or current_write_policy()
+    if snapshot.classifier_mode != "strict":
+        return True
+    # Check keys on their own and values with their enclosing key context.
+    # Finish traversal so circular metadata still raises.
+    has_secret = False
+    for value, keys in _metadata_write_candidates(metadata):
+        if detect_secrets(value) or any(detect_secrets(f"{key}={value}") for key in keys):
+            has_secret = True
+    return not has_secret

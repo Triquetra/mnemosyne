@@ -39,6 +39,7 @@ def _same_utc_day_future(
         return None
     return candidate
 from mnemosyne.core.memory import Mnemosyne
+from mnemosyne.core.streaming import EventType
 
 
 @pytest.fixture
@@ -88,6 +89,203 @@ def test_get_working_memory_respects_global_cross_session_visibility(temp_db):
     assert cross_session_global["id"] == global_id
     assert cross_session_global["memory_store"] == "working"
     assert reader.get(private_id) is None
+
+
+def test_update_working_respects_global_cross_session_visibility(temp_db):
+    writer = BeamMemory(session_id="session-a", db_path=temp_db)
+    global_id = writer.remember("global before", source="test", scope="global")
+    private_id = writer.remember("private before", source="test", scope="session")
+
+    updater = BeamMemory(session_id="session-b", db_path=temp_db)
+    assert updater.update_working(global_id, content="global after") is True
+    assert updater.get(global_id)["content"] == "global after"
+
+    assert updater.update_working(private_id, content="private after") is False
+    assert writer.get(private_id)["content"] == "private before"
+
+
+def test_update_working_stream_gate_rejects_before_any_write(temp_db):
+    writer = BeamMemory(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("before", source="test", scope="global")
+    events = []
+    updater = BeamMemory(
+        session_id="session-b", db_path=temp_db, event_emitter=events.append
+    )
+    changes_before = updater.conn.total_changes
+
+    updater.conn.execute("BEGIN")
+    try:
+        with pytest.raises(
+            beam_module.MemoryTransactionStateError,
+            match="commit before updating",
+        ):
+            updater.update_working(memory_id, content="after")
+
+        assert updater.conn.in_transaction is True
+        assert updater.conn.total_changes == changes_before
+        assert updater.get(memory_id)["content"] == "before"
+        assert events == []
+    finally:
+        updater.conn.rollback()
+
+
+def test_mnemosyne_update_reports_success_for_beam_only_global_memory(temp_db):
+    writer = BeamMemory(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("beam only before", source="test", scope="global")
+
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db)
+    assert updater.update(memory_id, content="beam only after") is True
+    assert updater.get(memory_id)["content"] == "beam only after"
+
+
+def test_mnemosyne_update_keeps_dual_written_global_memory_in_sync(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("dual before", source="test", scope="global")
+
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db)
+    assert updater.update(memory_id, content="dual after", importance=0.9) is True
+    updated = updater.get(memory_id)
+    assert updated["content"] == "dual after"
+    assert updated["importance"] == 0.9
+    legacy_content, legacy_importance = updater.conn.execute(
+        "SELECT content, importance FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert legacy_content == "dual after"
+    assert legacy_importance == 0.9
+
+
+def test_mnemosyne_update_rejects_dual_written_private_memory_cross_session(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("private before", source="test", scope="session")
+
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db)
+    assert updater.update(memory_id, content="private after") is False
+    assert writer.get(memory_id)["content"] == "private before"
+    legacy_content = updater.conn.execute(
+        "SELECT content FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()[0]
+    assert legacy_content == "private before"
+
+
+def test_mnemosyne_update_unknown_memory_emits_no_event(temp_db):
+    memory = Mnemosyne(session_id="session-a", db_path=temp_db).enable_streaming()
+
+    assert memory.update("unknown-memory", content="after") is False
+    assert memory.stream.get_buffer(event_types=[EventType.MEMORY_UPDATED]) == []
+
+
+def test_mnemosyne_update_foreign_private_memory_emits_no_event(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("private before", source="test", scope="session")
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db).enable_streaming()
+
+    assert updater.update(memory_id, content="private after") is False
+    assert writer.get(memory_id)["content"] == "private before"
+    assert updater.stream.get_buffer(event_types=[EventType.MEMORY_UPDATED]) == []
+
+
+def test_mnemosyne_update_stream_gate_rejects_before_any_write_or_event(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("before", source="test", scope="global")
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db).enable_streaming()
+    changes_before = updater.conn.total_changes
+
+    updater.conn.execute("BEGIN")
+    try:
+        with pytest.raises(
+            beam_module.MemoryTransactionStateError,
+            match="commit before updating",
+        ):
+            updater.update(memory_id, content="after", importance=0.9)
+
+        assert updater.conn.in_transaction is True
+        assert updater.conn.total_changes == changes_before
+        assert tuple(updater.conn.execute(
+            "SELECT content, importance FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()) == ("before", 0.5)
+        assert tuple(updater.conn.execute(
+            "SELECT content, importance FROM working_memory WHERE id = ?",
+            (memory_id,),
+        ).fetchone()) == ("before", 0.5)
+        assert updater.stream.get_buffer(event_types=[EventType.MEMORY_UPDATED]) == []
+    finally:
+        updater.conn.rollback()
+
+
+def test_mnemosyne_update_rolls_back_and_emits_no_event_when_beam_write_fails(
+    temp_db, monkeypatch
+):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("before", source="test", scope="global")
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db).enable_streaming()
+
+    def fail_second_dual_write(*args, **kwargs):
+        raise RuntimeError("forced BEAM update failure")
+
+    monkeypatch.setattr(updater.beam, "update_working", fail_second_dual_write)
+
+    with pytest.raises(RuntimeError, match="forced BEAM update failure"):
+        updater.update(memory_id, content="after", importance=0.9)
+
+    legacy_content, legacy_importance = writer.conn.execute(
+        "SELECT content, importance FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert (legacy_content, legacy_importance) == ("before", 0.5)
+    unchanged = writer.get(memory_id)
+    assert (unchanged["content"], unchanged["importance"]) == ("before", 0.5)
+    assert updater.stream.get_buffer(event_types=[EventType.MEMORY_UPDATED]) == []
+
+
+def test_mnemosyne_update_emits_once_after_dual_write_commit(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = writer.remember("before", source="test", scope="global")
+    updater = Mnemosyne(session_id="session-b", db_path=temp_db).enable_streaming()
+    observed = []
+
+    def observe(event):
+        legacy = updater.conn.execute(
+            "SELECT content, importance FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        working = updater.conn.execute(
+            "SELECT content, importance FROM working_memory WHERE id = ?", (memory_id,)
+        ).fetchone()
+        observed.append((event, legacy, working, updater.conn.in_transaction))
+
+    updater.stream.on(EventType.MEMORY_UPDATED, observe)
+
+    assert updater.update(memory_id, content="after", importance=0.9) is True
+    events = updater.stream.get_buffer(event_types=[EventType.MEMORY_UPDATED])
+    assert len(events) == 1
+    assert events[0].memory_id == memory_id
+    assert len(observed) == 1
+    _, legacy, working, in_transaction = observed[0]
+    assert tuple(legacy) == ("after", 0.9)
+    assert tuple(working) == ("after", 0.9)
+    assert in_transaction is False
+
+
+def test_mnemosyne_update_preserves_legacy_only_session_compatibility(temp_db):
+    writer = Mnemosyne(session_id="session-a", db_path=temp_db)
+    memory_id = "legacy-only-memory"
+    writer.conn.execute(
+        """
+        INSERT INTO memories (id, content, source, timestamp, session_id, importance)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (memory_id, "legacy before", "test", "2026-01-01T00:00:00", "session-a", 0.5),
+    )
+    writer.conn.commit()
+
+    assert writer.update(memory_id, content="legacy after") is True
+    assert writer.conn.execute(
+        "SELECT content FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()[0] == "legacy after"
+
+    other_session = Mnemosyne(session_id="session-b", db_path=temp_db)
+    assert other_session.update(memory_id, content="should not update") is False
+    assert writer.conn.execute(
+        "SELECT content FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()[0] == "legacy after"
 
 
 class _FakeAnnotations:
@@ -684,6 +882,242 @@ class TestFactAnnotationMatching:
         assert result == set()
 
 
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"from_date": "2026-09-11"}, {"eligible", "later", "other-source"}),
+        ({"to_date": "2026-09-11"}, {"eligible", "earlier", "other-source"}),
+        ({"source": " decision "}, {"eligible", "earlier", "later"}),
+        (
+            {"from_date": "2026-09-11", "to_date": "2026-09-11", "source": " decision "},
+            {"eligible"},
+        ),
+    ],
+    ids=["from-date", "to-date", "exact-source", "combined"],
+)
+def test_episodic_fact_matches_obey_write_date_and_source(
+    temp_db, monkeypatch, filters, expected,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.",
+         "2026-09-11T23:59:59.500000+00:00", " decision "),
+        ("earlier", "The assistant placed the blue envelope on the reception desk.",
+         "2026-09-10T12:00:00+00:00", " decision "),
+        ("later", "The supervisor checked the backup copy before breakfast.",
+         "2026-09-12T00:00:00+00:00", " decision "),
+        ("other-source", "The secretary sealed the inventory folder in the office.",
+         "2026-09-11T12:00:00+00:00", "decision"),
+    )
+    ids = {}
+    for label, content, timestamp, source in cases:
+        mid = memory.consolidate_to_episodic(
+            content, [], source=source, scope="global", event_timestamp=timestamp,
+        )
+        assert mid
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+
+    # Only the annotations contain the query token. Verify that every
+    # fixture reaches the episodic fact branch before applying filters.
+    unfiltered = memory.recall("orchid", top_k=10, _track_recall=False)
+    assert {row["id"] for row in unfiltered} == set(ids.values())
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in unfiltered)
+
+    filtered = memory.recall("orchid", top_k=10, _track_recall=False, **filters)
+    assert {row["id"] for row in filtered} == {ids[label] for label in expected}
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"veracity": "stated"}, {"eligible", "other-type"}),
+        ({"memory_type": "instruction"}, {"eligible", "other-veracity"}),
+        ({"veracity": "stated", "memory_type": "instruction"}, {"eligible"}),
+    ],
+    ids=["veracity", "memory-type", "combined"],
+)
+def test_episodic_fact_matches_obey_veracity_and_memory_type(
+    temp_db, monkeypatch, filters, expected,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.", "stated", "instruction"),
+        ("other-veracity", "The assistant placed the blue envelope on the desk.", "inferred", "instruction"),
+        ("other-type", "The supervisor checked the backup copy before breakfast.", "stated", "artifact"),
+    )
+    ids = {}
+    for label, content, veracity, memory_type in cases:
+        mid = memory.consolidate_to_episodic(content, [], source="decision", scope="global")
+        assert mid
+        memory.conn.execute(
+            "UPDATE episodic_memory SET veracity = ?, memory_type = ? WHERE id = ?",
+            (veracity, memory_type, mid),
+        )
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+    memory.conn.commit()
+
+    unfiltered = memory.recall("orchid", top_k=10, _track_recall=False)
+    assert {row["id"] for row in unfiltered} == set(ids.values())
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in unfiltered)
+
+    filtered = memory.recall("orchid", top_k=10, _track_recall=False, **filters)
+    assert {row["id"] for row in filtered} == {ids[label] for label in expected}
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
+
+
+def test_linear_fts_filters_veracity_and_memory_type_before_pool_limit(temp_db, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    for idx in range(60):
+        mid = memory.remember(
+            f"orchid orchid orchid filler item {idx}",
+            source="decision",
+            scope="global",
+            veracity="inferred",
+            memory_type="artifact",
+        )
+        assert mid
+    target = memory.remember(
+        "Preserve the single orchid checklist item carefully.",
+        source="decision",
+        scope="global",
+        veracity="stated",
+        memory_type="instruction",
+    )
+    assert target
+
+    by_veracity = memory.recall("orchid", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target]
+
+    by_type = memory.recall("orchid", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target]
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize(
+    "stored_form",
+    ["тёмную", "темную"],
+    ids=["exact-prefix", "yo-folded-variant"],
+)
+def test_cyrillic_like_fallback_filters_veracity_and_memory_type_before_pool_limit(
+    temp_db, monkeypatch, tier, stored_form,
+):
+    """Inflected Cyrillic rows excluded by veracity/memory_type must not crowd out eligible rows."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    table = "working_memory" if tier == "working" else "episodic_memory"
+    filler_count = 260 if tier == "working" else 120
+
+    filler_rows = [
+        (
+            f"cyr-{idx:04d}",
+            f"Пользователь выбрал {stored_form} тему интерфейса номер {idx}",
+            "decision",
+            "2026-06-01T12:00:00",
+            0.7,
+            "test",
+            "global",
+            "inferred",
+            "artifact",
+        )
+        for idx in range(filler_count)
+    ]
+    target_id = "cyr-zzzz-target"
+    target_row = (
+        target_id,
+        f"Всегда используй {stored_form} тему консоли для отчёта.",
+        "decision",
+        "2026-06-01T12:05:00",
+        0.9,
+        "test",
+        "global",
+        "stated",
+        "instruction",
+    )
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {table} "
+            "(id, content, source, timestamp, importance, session_id, scope, veracity, memory_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            filler_rows + [target_row],
+        )
+
+    # Query nominative "тёмная" while stored rows hold inflected "тёмную": FTS5 misses
+    # and routes into _cyrillic_like_search with a 250-row (WM) / 100-row (EM) pool cap.
+    by_veracity = memory.recall("тёмная", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target_id]
+
+    by_type = memory.recall("тёмная", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target_id]
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_cjk_like_fallback_filters_veracity_and_memory_type_before_pool_limit(
+    temp_db, monkeypatch, tier,
+):
+    """CJK LIKE fallback rows excluded by veracity/memory_type must not crowd out eligible rows."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    table = "working_memory" if tier == "working" else "episodic_memory"
+    filler_count = 260 if tier == "working" else 120
+
+    filler_rows = [
+        (
+            f"cjk-{idx:04d}",
+            f"アイスコーヒー専門店メモ{idx}",
+            "decision",
+            "2026-06-01T12:00:00",
+            0.7,
+            "test",
+            "global",
+            "inferred",
+            "artifact",
+        )
+        for idx in range(filler_count)
+    ]
+    target_id = "cjk-zzzz-target"
+    target_row = (
+        target_id,
+        "アイスコーヒー抽出手順を必ず記録する",
+        "decision",
+        "2026-06-01T12:05:00",
+        0.9,
+        "test",
+        "global",
+        "stated",
+        "instruction",
+    )
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {table} "
+            "(id, content, source, timestamp, importance, session_id, scope, veracity, memory_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            filler_rows + [target_row],
+        )
+
+    # Substring katakana query "コーヒー" misses unicode61 FTS5 on compound token
+    # "アイスコーヒー..." and falls back to _cjk_like_search.
+    by_veracity = memory.recall("コーヒー", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target_id]
+
+    by_type = memory.recall("コーヒー", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target_id]
+
+
 class TestBeamSchema:
     def test_init_creates_tables(self, temp_db):
         init_beam(temp_db)
@@ -727,6 +1161,27 @@ class TestBeamSchema:
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()]
         assert "filler_table" in tables
+        conn.close()
+
+    def test_vec_type_probe_reports_the_error_that_ended_the_transaction(self, temp_db, monkeypatch):
+        """A hard SQLite error drops the savepoint; the probe must not hide it (#1579)."""
+        sqlite_vec = pytest.importorskip("sqlite_vec")
+        conn = sqlite3.connect(temp_db)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        monkeypatch.setattr(beam_module, "_SQLITE_VEC_AVAILABLE", True)
+        monkeypatch.setattr(beam_module, "VEC_TYPE", "int8")
+
+        # Interrupt CREATE VIRTUAL TABLE once. SQLite then rolls back the whole
+        # transaction, as it can for "disk I/O error" and "disk is full".
+        pending = []
+        conn.set_trace_callback(
+            lambda sql: pending.append(1) if sql.startswith("CREATE VIRTUAL TABLE") else None
+        )
+        conn.set_progress_handler(lambda: pending.pop() if pending else 0, 1)
+
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            beam_module._detect_vec_type(conn)
         conn.close()
 
 
@@ -903,7 +1358,8 @@ class TestWorkingMemory:
         assert "USE TEMP B-TREE" not in global_plan
         assert "USE TEMP B-TREE" not in session_plan
 
-    def test_trim_old_memories(self, temp_db):
+    def test_trim_old_memories(self, temp_db, monkeypatch):
+        monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")  # opt-in (#1406)
         beam = BeamMemory(session_id="s1", db_path=temp_db)
         # Insert old memory directly
         conn = sqlite3.connect(temp_db)
@@ -1059,6 +1515,104 @@ class TestWorkingMemory:
         assert past_mid not in ctx
         assert future_mid in {r["id"] for r in beam.recall("offset stored future", top_k=10)}
         assert past_mid not in {r["id"] for r in beam.recall("offset stored past", top_k=10)}
+
+    def test_invalidate_rejects_offset_bearing_expiry(self, temp_db):
+        """Review on #1113 (fifth round): the invalidate() active check must
+        judge ``valid_until`` chronologically, like every julianday-based
+        surface. A legacy/imported row can store an offset-bearing expiry
+        (e.g. ``...T18:30:00+07:00`` = 11:30Z, already expired at a 12:00Z
+        now) whose digits still sort AFTER a UTC ``now`` string, so the old
+        lexical ``>`` read the dead target as active and superseded it.
+        """
+        now = datetime.now(timezone.utc)
+        beam = BeamMemory(session_id="s1", db_path=temp_db)
+        target = beam.remember("offset-expired target", source="test", importance=0.9)
+        replacement = beam.remember("healthy replacement", source="test", importance=0.9)
+        # Expired 30 minutes ago, stored at UTC+07:00.
+        stored = (now - timedelta(minutes=30)).astimezone(
+            timezone(timedelta(hours=7))
+        ).isoformat()
+        # Fixture sanity: this value genuinely misleads a lexical filter —
+        # the displayed clock (now-30min+7h) always sorts after now, whether
+        # the date rolled over or not.
+        assert stored > now.isoformat(), (
+            "fixture: the stored value must sort lexically AFTER aware-UTC now")
+        beam.conn.execute(
+            "UPDATE working_memory SET valid_until = ? WHERE id = ?",
+            (stored, target),
+        )
+        beam.conn.commit()
+
+        assert beam.invalidate(target, replacement_id=replacement) is False, (
+            "an expired target must never accept supersession")
+        row = beam.conn.execute(
+            "SELECT superseded_by FROM working_memory WHERE id = ?", (target,)
+        ).fetchone()
+        assert row[0] is None, "the original memory must not be superseded"
+
+    def test_invalidate_rejects_equal_instant(self, temp_db, monkeypatch):
+        """Review on #1113: eligibility is a strict ``>`` — a row whose
+        expiry is exactly ``now`` is expired, not still active.
+
+        The clock is frozen at the stored instant for the invalidation call,
+        so the two operands are the same instant to the microsecond; a
+        ``>=`` regression would accept the supersession and fail here
+        (review on #1142: without freezing, the captured ``at_now`` drifts
+        microseconds ahead of ``invalidate``'s own ``now`` and the equality
+        boundary is not actually pinned).
+        """
+        import datetime as _dt
+
+        frozen = _dt.datetime(2026, 10, 6, 12, 0, 0, tzinfo=_dt.timezone.utc)
+
+        class _FrozenDatetime(_dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen if tz is not None else frozen.replace(tzinfo=None)
+
+        beam = BeamMemory(session_id="s1", db_path=temp_db)
+        target = beam.remember("equal-instant target", source="test", importance=0.9)
+        replacement = beam.remember("healthy replacement", source="test", importance=0.9)
+        beam.conn.execute(
+            "UPDATE working_memory SET valid_until = ? WHERE id = ?",
+            (frozen.isoformat(), target),
+        )
+        beam.conn.commit()
+
+        monkeypatch.setattr(beam_module, "datetime", _FrozenDatetime)
+        assert beam.invalidate(target, replacement_id=replacement) is False
+        row = beam.conn.execute(
+            "SELECT superseded_by FROM working_memory WHERE id = ?", (target,)
+        ).fetchone()
+        assert row[0] is None
+
+    def test_invalidate_accepts_future_offset_bearing_target(self, temp_db):
+        """Review on #1113: the fix must not lose still-valid rows. A future
+        expiry stored at UTC-05:00 sorts lexically BEFORE aware-UTC now
+        (misleading the old check into reading it expired) but is
+        chronologically active, so the invalidation must succeed.
+        """
+        now = datetime.now(timezone.utc)
+        beam = BeamMemory(session_id="s1", db_path=temp_db)
+        target = beam.remember("future-offset target", source="test", importance=0.9)
+        replacement = beam.remember("healthy replacement", source="test", importance=0.9)
+        stored = (now + timedelta(hours=1)).astimezone(
+            timezone(timedelta(hours=-5))
+        ).isoformat()
+        assert stored < now.isoformat(), (
+            "fixture: the stored value must sort lexically BEFORE aware-UTC now")
+        beam.conn.execute(
+            "UPDATE working_memory SET valid_until = ? WHERE id = ?",
+            (stored, target),
+        )
+        beam.conn.commit()
+
+        assert beam.invalidate(target, replacement_id=replacement) is True, (
+            "a chronologically future expiry must stay supersede-able")
+        row = beam.conn.execute(
+            "SELECT superseded_by FROM working_memory WHERE id = ?", (target,)
+        ).fetchone()
+        assert row[0] == replacement
 
     def test_lowercase_t_valid_until_normalized_to_utc(self, temp_db, non_utc_tz):
         """#525: valid_until with a lowercase ``t`` separator is normalized.
@@ -1993,6 +2547,7 @@ class TestExportImport:
 class TestProviderContextSafety:
     def test_subagent_context_does_not_initialize_or_write(self, temp_db, monkeypatch):
         import importlib.util
+        import json
         import sys
         from pathlib import Path
 
@@ -2033,7 +2588,10 @@ class TestProviderContextSafety:
                 "scope": "session",
             },
         )
-        assert "not initialized" in result
+        payload = json.loads(result)
+        assert payload["status"] == "memory_unavailable"
+        assert payload["reason_code"] == "skipped_context"
+        assert "context=subagent" in payload["reason"]
 
         conn = sqlite3.connect(temp_db)
         cursor = conn.cursor()
@@ -2042,6 +2600,141 @@ class TestProviderContextSafety:
         count = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] if exists else 0
         conn.close()
         assert count == 0
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("filter_key", ["from_date", "to_date", "source"])
+def test_filtered_fts_recovers_matching_row_from_full_pool(tmp_path, monkeypatch, tier, filter_key):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+    if tier == "working":
+        save = memory.remember
+    else:
+        def save(content, **kwargs):
+            return memory.consolidate_to_episodic(content, [], **kwargs)
+
+    wanted = save(
+        "A gardener moved the orchid to a new wooden shelf in the conservatory.",
+        source="decision",
+        scope="global",
+    )
+    distractors = [
+        save(
+            f"Orchid orchid orchid, archived inventory label number {index}.",
+            source="archive",
+            scope="global",
+        )
+        for index in range(75)
+    ]
+    assert wanted and all(distractors) and len(set(distractors)) == 75
+    distractor_date = "2026-09-12" if filter_key == "to_date" else "2026-09-09"
+    memory.conn.executemany(
+        f"UPDATE {tier}_memory SET timestamp = ? WHERE id = ?",
+        [(f"{distractor_date}T12:00:00+00:00", key) for key in distractors]
+        + [("2026-09-10T12:00:00+00:00", wanted)],
+    )
+    memory.conn.commit()
+
+    unfiltered = memory.recall("orchid", top_k=5)
+    assert unfiltered
+    assert {row["id"] for row in unfiltered} <= set(distractors)
+
+    filter_value = "decision" if filter_key == "source" else "2026-09-10"
+    filtered = memory.recall("orchid", top_k=5, **{filter_key: filter_value})
+    assert [(row["id"], row["tier"]) for row in filtered] == [(wanted, tier)]
+    assert filtered[0]["fts_score"] > 0.0
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("global_match", [False, True])
+def test_filtered_fts_uses_recent_fallback_only_without_a_global_match(
+    tmp_path, monkeypatch, tier, global_match,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "0")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+
+    def save(content, source):
+        opts = dict(source=source, scope="global", importance=0.9)
+        if tier == "working":
+            return memory.remember(content, **opts)
+        return memory.consolidate_to_episodic(content, [], **opts)
+
+    if global_match:
+        assert save("An orchid was put on the wooden shelf.", "archive")
+    substring = save("The orchidarium was installed near the window.", "decision")
+    assert substring
+
+    rows = memory.recall("orchid", source="decision", top_k=5, _track_recall=False)
+    if global_match:
+        assert rows == []
+    else:
+        assert [(row["id"], row["fts_score"]) for row in rows] == [(substring, 0.0)]
+
+
+@pytest.mark.parametrize(("table", "key"), [("fts_working", "id"), ("fts_episodes", "rowid")])
+def test_filtered_fts_match_presence_respects_read_scope(temp_db, table, key):
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+    memory.conn.execute(
+        f"INSERT INTO {memory_table} (id, session_id, scope, channel_id, source, content, timestamp)"
+        " VALUES ('fixture', 'writer', 'session', 'catalog', 'archive', 'orchid', '2026-09-10')",
+    )
+    memory.conn.commit()
+    for channel, expected in (("elsewhere", False), ("catalog", True)):
+        scope, params = beam_module._recall_scope_where(
+            session_id="reader", cross_session=False, channel_id=channel,
+        )
+        scope += " AND channel_id = ?"
+        params = (*params, channel)
+        rows, has_other_matches = beam_module._fts_primary_rows(
+            memory.conn, table, key, "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql=f"{scope} AND source = ?",
+            where_params=(*params, "decision"), scope_sql=scope, scope_params=params,
+        )
+        assert rows == []
+        assert has_other_matches is expected
+        assert not memory.conn.in_transaction
+
+
+def test_filtered_fts_presence_probe_shares_ranked_read_snapshot(temp_db, monkeypatch):
+    # A peer must commit while the reader's snapshot is still open.
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    if memory.conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        pytest.skip("Concurrent reader and writer require SQLite WAL mode")
+    staged_rows = beam_module._fts_staged_rows
+
+    def insert_after_ranked_read(conn, *args, **kwargs):
+        rows = staged_rows(conn, *args, **kwargs)
+        with sqlite3.connect(temp_db) as writer:
+            writer.execute(
+                "INSERT INTO working_memory (id, session_id, source, content, timestamp)"
+                " VALUES ('fixture', 'test', 'decision', 'orchid', '2026-09-10')",
+            )
+        return rows
+
+    def read():
+        return beam_module._fts_primary_rows(
+            memory.conn, "fts_working", "id", "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql="source = ?", where_params=("decision",),
+            scope_sql=None, scope_params=(),
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(beam_module, "_fts_staged_rows", insert_after_ranked_read)
+        assert read() == ([], False)
+    assert not memory.conn.in_transaction
+    memory.conn.execute("BEGIN")
+    try:
+        rows, has_other_matches = read()
+        assert [row["id"] for row in rows] == ["fixture"]
+        assert not has_other_matches
+        assert memory.conn.in_transaction
+    finally:
+        memory.conn.rollback()
 
 
 class TestCrossSessionRecall:
@@ -2315,13 +3008,26 @@ class TestTieredDegradation:
         assert any("tier" in idx for idx in indexes), "idx_em_tier index missing"
         conn.close()
 
-    def test_episodic_memory_defaults_to_tier_1(self, temp_db):
-        """New episodic memories should default to tier 1."""
+    def test_episodic_memory_defaults_to_configured_consolidation_tier(self, temp_db, monkeypatch):
+        """New consolidation summaries default to MNEMOSYNE_CONSOLIDATION_TIER (3).
+
+        Pre-#506 the INSERT omitted `tier` entirely, so summaries landed on the
+        schema default of 1 (full ranking weight) and outranked the sources they
+        paraphrase. Derived rows now enter degraded; the schema default of 1 is
+        still what a caller gets by passing `tier=1` explicitly.
+        """
+        monkeypatch.delenv("MNEMOSYNE_CONSOLIDATION_TIER", raising=False)
         beam = BeamMemory(session_id="s1", db_path=temp_db)
         eid = beam.consolidate_to_episodic(
-            summary="Default tier should be 1",
+            summary="Default tier should be the consolidation tier",
             source_wm_ids=["wm1"],
             importance=0.8
+        )
+        legacy_eid = beam.consolidate_to_episodic(
+            summary="Explicit tier 1 restores the legacy weight",
+            source_wm_ids=["wm1"],
+            importance=0.8,
+            tier=1,
         )
 
         conn = sqlite3.connect(temp_db)
@@ -2329,8 +3035,12 @@ class TestTieredDegradation:
         tier = cursor.execute(
             "SELECT tier FROM episodic_memory WHERE id = ?", (eid,)
         ).fetchone()[0]
+        legacy_tier = cursor.execute(
+            "SELECT tier FROM episodic_memory WHERE id = ?", (legacy_eid,)
+        ).fetchone()[0]
         conn.close()
-        assert tier == 1, f"Expected tier=1, got tier={tier}"
+        assert tier == 3, f"Expected tier=3, got tier={tier}"
+        assert legacy_tier == 1, f"Expected tier=1, got tier={legacy_tier}"
 
     def test_degrade_episodic_tier1_to_tier2(self, temp_db, monkeypatch):
         """Tier 1 memories older than TIER2_DAYS should degrade to tier 2."""
@@ -2342,7 +3052,8 @@ class TestTieredDegradation:
         eid = beam.consolidate_to_episodic(
             summary="This memory is old enough for tier 2 degradation",
             source_wm_ids=["wm1"],
-            importance=0.7
+            importance=0.7,
+            tier=1,  # start hot: this test exercises the 1→2 transition
         )
 
         # Backdate the episodic memory to be older than 5 days
@@ -2375,7 +3086,8 @@ class TestTieredDegradation:
         eid = beam.consolidate_to_episodic(
             summary="This memory will go all the way to tier 3",
             source_wm_ids=["wm1"],
-            importance=0.6
+            importance=0.6,
+            tier=1,  # start hot: this test walks the full 1→2→3 path
         )
 
         # First degrade to tier 2 (older than 1 day)
@@ -2409,7 +3121,8 @@ class TestTieredDegradation:
         beam.consolidate_to_episodic(
             summary="Should be counted but not degraded",
             source_wm_ids=["wm1"],
-            importance=0.7
+            importance=0.7,
+            tier=1,  # start hot: this test exercises the 1→2 candidate count
         )
 
         conn = sqlite3.connect(temp_db)
@@ -2446,7 +3159,8 @@ class TestTieredDegradation:
             eid = beam.consolidate_to_episodic(
                 summary=f"Memory {i} for batch limit test",
                 source_wm_ids=[f"wm{i}"],
-                importance=0.5
+                importance=0.5,
+                tier=1,  # start hot: the batch limit applies to the 1→2 pass
             )
             eids.append(eid)
 
@@ -2472,7 +3186,8 @@ class TestTieredDegradation:
         eid = beam.consolidate_to_episodic(
             summary="Python projects use virtual environments for isolation",
             source_wm_ids=["wm1"],
-            importance=0.9
+            importance=0.9,
+            tier=1,  # start hot: this test degrades down to tier 3
         )
 
         # Degrade to tier 3
@@ -2544,7 +3259,8 @@ class TestTieredDegradation:
         eid = beam.consolidate_to_episodic(
             summary="The user's favorite programming language is Rust for systems work",
             source_wm_ids=["wm1"],
-            importance=0.85
+            importance=0.85,
+            tier=1,  # start hot: this test degrades down to tier 3
         )
 
         conn = sqlite3.connect(temp_db)
@@ -2938,6 +3654,40 @@ class TestConsolidationHealth:
         assert h["status"] == "healthy"
         assert h["last_successful_consolidation"] is not None
 
+    def test_health_error_count_ignores_successful_runs_mentioning_fail(self, temp_db):
+        """A successful consolidation whose summary text contains "fail" (#717)."""
+        beam = BeamMemory(session_id="s1", db_path=temp_db)
+        conn = sqlite3.connect(temp_db)
+        conn.execute(
+            "INSERT INTO consolidation_log (session_id, items_consolidated, "
+            "summary_preview, created_at) VALUES (?, ?, ?, datetime('now'))",
+            ("s1", 3, "consolidated memory about a failed deployment postmortem"),
+        )
+        conn.commit()
+        conn.close()
+
+        h = beam.health()
+        assert h["error_count"] == 0
+
+    def test_health_error_count_still_counts_genuine_zero_item_failures(self, temp_db):
+        """A real failed run (zero items, error-shaped summary) still counts."""
+        beam = BeamMemory(session_id="s1", db_path=temp_db)
+        conn = sqlite3.connect(temp_db)
+        conn.executemany(
+            "INSERT INTO consolidation_log (session_id, items_consolidated, "
+            "summary_preview, created_at) VALUES (?, ?, ?, datetime('now'))",
+            [
+                ("s1", 0, "error: provider timeout during consolidation"),
+                ("s1", 0, "consolidation failed: no working memory read lock"),
+                ("s1", 0, "nothing to consolidate"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        h = beam.health()
+        assert h["error_count"] == 2
+
 
 class TestUpdateRefreshesDerivedState:
     """Issue #110: update() must reindex FTS5 + recompute vector embeddings."""
@@ -3191,3 +3941,42 @@ def test_remember_warns_when_embed_returns_wrong_count(temp_db, monkeypatch, cap
     assert "content for count mismatch check" not in msg, (
         f"WARNING log leaked memory content: {msg!r}"
     )
+
+
+def test_repair_vec_working_accepts_plain_sqlite_connection(temp_db):
+    """repair_vec_working must not depend on sqlite3.Row row_factory."""
+    pytest.importorskip("numpy")
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+
+    beam = BeamMemory(session_id="repair-plain-conn", db_path=temp_db)
+    _require_vec_working(beam.conn)
+
+    now = datetime.now().isoformat()
+    beam.conn.execute(
+        """
+        INSERT INTO working_memory
+            (id, content, source, timestamp, session_id, scope, importance)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("plain-conn-1", "needs vec backfill", "chat", now, "repair-plain-conn", "session", 0.5),
+    )
+    beam.conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+        ("plain-conn-1", beam_module._embeddings.serialize(_unit_embedding()), "test"),
+    )
+    beam.conn.commit()
+
+    # Plain connection: no row_factory, so rows are tuples.
+    conn = sqlite3.connect(str(temp_db))
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        assert conn.row_factory is None
+
+        result = beam_module.repair_vec_working(conn)
+
+        assert result.get("status") != "error", result.get("error")
+        assert result["inserted"] == 1
+        assert result["after"]["missing_vec_working_rows"] == 0
+    finally:
+        conn.close()

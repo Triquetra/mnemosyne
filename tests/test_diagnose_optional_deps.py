@@ -45,7 +45,7 @@ def test_run_diagnostics_counts_lowercase_error_status(tmp_path, monkeypatch):
     monkeypatch.setattr(
         diagnose,
         "collect_runtime_diagnostics",
-        lambda: {
+        lambda **kwargs: {
             "checks": [
                 {"category": "test", "check": "lowercase_error", "status": "error", "detail": ""},
             ]
@@ -67,7 +67,7 @@ def test_diagnose_vector_guidance_uses_valid_sleep_actions(tmp_path, monkeypatch
     monkeypatch.setattr(
         diagnose,
         "collect_runtime_diagnostics",
-        lambda: {
+        lambda **kwargs: {
             "checks": [
                 {"category": "deps", "check": "embeddings_available", "status": "YES", "detail": ""},
                 {"category": "deps", "check": "sqlite_vec_available", "status": "YES", "detail": ""},
@@ -164,7 +164,8 @@ def test_diagnose_reports_memory_orphans_without_mutating_rows(tmp_path, monkeyp
         for table in ("working_memory", "memories", "episodic_memory", "gists", "memory_embeddings")
     }
     assert after_counts == before_counts
-    assert _entry(summary, "foreign_keys_enabled")["status"] == "NO"
+    # Diagnostics opens its own handle, so the fixture's PRAGMA does not reach it.
+    assert _entry(summary, "foreign_keys_enabled")["status"] == "YES"
     assert _entry(summary, "sqlite_quick_check")["status"] == "OK"
     assert _entry(summary, "gists_total")["status"] == "3"
     assert _entry(summary, "gists_orphan_memory_id")["status"] == "1"
